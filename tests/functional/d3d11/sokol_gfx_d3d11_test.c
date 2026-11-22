@@ -17,6 +17,7 @@
 //    - View creation (SRV / UAV / RTV / DSV)       _sg_d3d11_create_view
 //    - Pass begin/end (swapchain, offscreen, MSAA) _sg_d3d11_begin_pass / _sg_d3d11_end_pass
 //    - Draw / dispatch                             _sg_d3d11_draw / _sg_d3d11_dispatch
+//    - Draw / dispatch indirect                    _sg_d3d11_draw_indirect / _sg_d3d11_dispatch_indirect
 //    - Fragment UAVs (register checks, binding)    _sg_validate_pipeline_desc / _sg_d3d11_apply_bindings
 //    - Resource updates (Map / UpdateSubresource)  _sg_d3d11_update_* / _sg_d3d11_write_*
 //    - Injected native handles                     sg_*_desc.d3d11_buffer / .d3d11_texture
@@ -47,10 +48,7 @@ static void reset_log(void) {
 }
 
 static void capture_log(const char* tag, uint32_t log_level, uint32_t log_item_id, const char* msg, uint32_t line_nr, const char* file, void* ud) {
-    (void)tag; (void)file; (void)ud;
-    if (getenv("D3D11_TEST_VERBOSE")) {
-        printf("  [log] level=%u item=%u line=%u: %s\n", log_level, log_item_id, line_nr, msg ? msg : "");
-    }
+    (void)tag; (void)msg; (void)line_nr; (void)file; (void)ud;
     if (num_log_items < MAX_LOG_ITEMS) {
         log_levels[num_log_items] = log_level;
         log_items[num_log_items++] = (sg_log_item)log_item_id;
@@ -252,7 +250,7 @@ UTEST(sokol_gfx_d3d11, image_2d_creates_texture2d) {
     sg_image img = sg_make_image(&(sg_image_desc){
         .width = 16, .height = 16,
         .pixel_format = SG_PIXELFORMAT_RGBA8,
-        .data.mip_levels[0] = SG_RANGE(pixels),
+        .data = SG_RANGE(pixels),
     });
     T(sg_query_image_state(img) == SG_RESOURCESTATE_VALID);
     T(d3d11_mock_live_object_count() == before + 1);
@@ -345,7 +343,7 @@ UTEST(sokol_gfx_d3d11, image_compressed_bc3) {
     sg_image img = sg_make_image(&(sg_image_desc){
         .width = 16, .height = 16,
         .pixel_format = SG_PIXELFORMAT_BC3_RGBA,
-        .data.mip_levels[0] = SG_RANGE(bc3),
+        .data = SG_RANGE(bc3),
     });
     T(sg_query_image_state(img) == SG_RESOURCESTATE_VALID);
     sg_destroy_image(img);
@@ -362,7 +360,6 @@ UTEST(sokol_gfx_d3d11, image_inject_native_texture) {
     sg_image img = sg_make_image(&(sg_image_desc){
         .width = 16, .height = 16,
         .pixel_format = SG_PIXELFORMAT_RGBA8,
-        .usage.immutable = true,
         .d3d11_texture = raw,
     });
     T(sg_query_image_state(img) == SG_RESOURCESTATE_VALID);
@@ -649,7 +646,7 @@ UTEST(sokol_gfx_d3d11, view_texture_creates_srv) {
     uint8_t px[4 * 4 * 4] = {0};
     sg_image img = sg_make_image(&(sg_image_desc){
         .width = 4, .height = 4, .pixel_format = SG_PIXELFORMAT_RGBA8,
-        .data.mip_levels[0] = SG_RANGE(px),
+        .data = SG_RANGE(px),
     });
     const int before = d3d11_mock_live_object_count();
     sg_view v = sg_make_view(&(sg_view_desc){ .texture.image = img });
@@ -710,7 +707,7 @@ UTEST(sokol_gfx_d3d11, view_srv_create_fail) {
     uint8_t px[4 * 4 * 4] = {0};
     sg_image img = sg_make_image(&(sg_image_desc){
         .width = 4, .height = 4, .pixel_format = SG_PIXELFORMAT_RGBA8,
-        .data.mip_levels[0] = SG_RANGE(px),
+        .data = SG_RANGE(px),
     });
     d3d11_mock_fail_next_create(1);
     sg_view v = sg_make_view(&(sg_view_desc){ .texture.image = img });
@@ -1152,6 +1149,17 @@ UTEST(sokol_gfx_d3d11, buffer_usage_matrix) {
     T(check_buffer_desc(&(sg_buffer_desc){ .usage = { .index_buffer = true, .write_unsealed = true }, .size = 64 }, 64, D3D11_USAGE_DEFAULT, IB, 0, 0));
     T(check_buffer_desc(&(sg_buffer_desc){ .usage.copy_dst = true, .size = 64 }, 64, D3D11_USAGE_DEFAULT, VB, 0, 0));
     T(check_buffer_desc(&(sg_buffer_desc){ .usage = { .index_buffer = true, .copy_dst = true }, .size = 64 }, 64, D3D11_USAGE_DEFAULT, IB, 0, 0));
+    // indirect buffers => DRAWINDIRECT_ARGS misc flag, no bind flag of their own
+    const UINT DIA = D3D11_RESOURCE_MISC_DRAWINDIRECT_ARGS;
+    T(check_buffer_desc(&(sg_buffer_desc){ .usage.indirect_buffer = true, .data = data }, 64, D3D11_USAGE_DEFAULT, 0, 0, DIA));
+    T(check_buffer_desc(&(sg_buffer_desc){ .usage = { .vertex_buffer = true, .indirect_buffer = true }, .data = data }, 64, D3D11_USAGE_DEFAULT, VB, 0, DIA));
+    T(check_buffer_desc(&(sg_buffer_desc){ .usage = { .index_buffer = true, .indirect_buffer = true }, .data = data }, 64, D3D11_USAGE_DEFAULT, IB, 0, DIA));
+    T(check_buffer_desc(&(sg_buffer_desc){ .usage = { .storage_buffer = true, .indirect_buffer = true }, .size = 256 }, 256, D3D11_USAGE_DEFAULT, SRV|UAV, 0, RAW|DIA));
+    // dynamic buffers need at least one bind flag, sokol adds a dummy SRV bind flag
+    T(check_buffer_desc(&(sg_buffer_desc){ .usage = { .indirect_buffer = true, .write_transient = true }, .size = 128 }, 128, D3D11_USAGE_DYNAMIC, SRV, W, DIA));
+    T(check_buffer_desc(&(sg_buffer_desc){ .usage = { .storage_buffer = true, .indirect_buffer = true, .write_transient = true }, .size = 128 }, 128, D3D11_USAGE_DYNAMIC, SRV, W, RAW|DIA));
+    T(check_buffer_desc(&(sg_buffer_desc){ .usage = { .indirect_buffer = true, .write_unsealed = true }, .size = 64 }, 64, D3D11_USAGE_DEFAULT, 0, 0, DIA));
+    T(check_buffer_desc(&(sg_buffer_desc){ .usage = { .indirect_buffer = true, .copy_dst = true }, .size = 64 }, 64, D3D11_USAGE_DEFAULT, 0, 0, DIA));
     teardown();
 }
 
@@ -1611,6 +1619,233 @@ UTEST(sokol_gfx_d3d11, copy_buffer_to_image_rejects_staging_index_buffer) {
 }
 
 //------------------------------------------------------------------------------
+//  sg_copy_image_to_image (=> CopySubresourceRegion)
+//------------------------------------------------------------------------------
+static sg_image make_copy_image(sg_image_type type, int w, int h, int num_slices, int num_mips, sg_pixel_format fmt, sg_image_usage usage) {
+    return sg_make_image(&(sg_image_desc){
+        .type = type, .width = w, .height = h, .num_slices = num_slices, .num_mipmaps = num_mips,
+        .pixel_format = fmt, .usage = usage,
+    });
+}
+#define COPY_SRC_USAGE ((sg_image_usage){ .copy_src = true, .copy_dst = true })
+#define COPY_DST_USAGE ((sg_image_usage){ .copy_dst = true })
+
+UTEST(sokol_gfx_d3d11, copy_image_to_image_features) {
+    setup();
+    T(sg_query_features().copy_image_to_image_relaxed_pixel_format);
+    teardown();
+}
+
+UTEST(sokol_gfx_d3d11, copy_image_to_image_2d_defaults) {
+    setup();
+    sg_image src = make_copy_image(SG_IMAGETYPE_2D, 16, 16, 1, 1, SG_PIXELFORMAT_RGBA8, COPY_SRC_USAGE);
+    sg_image dst = make_copy_image(SG_IMAGETYPE_2D, 16, 16, 1, 1, SG_PIXELFORMAT_RGBA8, COPY_DST_USAGE);
+    d3d11_mock_clear_calls();
+    sg_copy_image_to_image(&(sg_copy_image_to_image_desc){ .src.image = src, .dst.image = dst });
+    T(no_errors());
+    T(d3d11_mock_num_calls() == 1);
+    const d3d11_mock_call_t* c = LAST(COPY_SUBRESOURCE_REGION);
+    T(c && (c->dst == ntex(dst)) && (c->src == ntex(src)));
+    T(c && (c->dst_subres == 0) && (c->src_subres == 0));
+    T(c && (c->dst_x == 0) && (c->dst_y == 0) && (c->dst_z == 0));
+    T(c && c->has_box);
+    T(c && (c->box.left == 0) && (c->box.right == 16) && (c->box.top == 0) && (c->box.bottom == 16) && (c->box.front == 0) && (c->box.back == 1));
+    sg_destroy_image(src);
+    sg_destroy_image(dst);
+    teardown();
+}
+
+UTEST(sokol_gfx_d3d11, copy_image_to_image_2d_subrect) {
+    setup();
+    sg_image src = make_copy_image(SG_IMAGETYPE_2D, 16, 16, 1, 1, SG_PIXELFORMAT_RGBA8, COPY_SRC_USAGE);
+    sg_image dst = make_copy_image(SG_IMAGETYPE_2D, 32, 32, 1, 1, SG_PIXELFORMAT_RGBA8, COPY_DST_USAGE);
+    d3d11_mock_clear_calls();
+    sg_copy_image_to_image(&(sg_copy_image_to_image_desc){
+        .src = { .image = src, .x = 2, .y = 3 },
+        .dst = { .image = dst, .x = 10, .y = 20 },
+        .size = { .width = 8, .height = 4 },
+    });
+    T(no_errors());
+    T(COUNT(COPY_SUBRESOURCE_REGION) == 1);
+    const d3d11_mock_call_t* c = LAST(COPY_SUBRESOURCE_REGION);
+    T(c && (c->dst_x == 10) && (c->dst_y == 20) && (c->dst_z == 0));
+    T(c && (c->box.left == 2) && (c->box.right == 10) && (c->box.top == 3) && (c->box.bottom == 7) && (c->box.front == 0) && (c->box.back == 1));
+    sg_destroy_image(src);
+    sg_destroy_image(dst);
+    teardown();
+}
+
+UTEST(sokol_gfx_d3d11, copy_image_to_image_array_mip_slices) {
+    setup();
+    sg_image src = make_copy_image(SG_IMAGETYPE_ARRAY, 8, 8, 4, 2, SG_PIXELFORMAT_RGBA8, COPY_SRC_USAGE);
+    sg_image dst = make_copy_image(SG_IMAGETYPE_ARRAY, 4, 4, 3, 3, SG_PIXELFORMAT_RGBA8, COPY_DST_USAGE);
+    d3d11_mock_clear_calls();
+    // src mip 1 (4x4) slices 1..2 => dst mip 0 (4x4) slices 0..1
+    sg_copy_image_to_image(&(sg_copy_image_to_image_desc){
+        .src = { .image = src, .mip_level = 1, .slice = 1 },
+        .dst = { .image = dst, .mip_level = 0, .slice = 0 },
+        .size = { .num_slices = 2 },
+    });
+    T(no_errors());
+    T(COUNT(COPY_SUBRESOURCE_REGION) == 2);
+    const d3d11_mock_call_t* c0 = NTH(COPY_SUBRESOURCE_REGION, 0);
+    const d3d11_mock_call_t* c1 = NTH(COPY_SUBRESOURCE_REGION, 1);
+    // subresource = mip + slice * num_mips
+    T(c0 && (c0->src_subres == 3) && (c0->dst_subres == 0));
+    T(c1 && (c1->src_subres == 5) && (c1->dst_subres == 3));
+    T(c0 && (c0->box.left == 0) && (c0->box.right == 4) && (c0->box.top == 0) && (c0->box.bottom == 4) && (c0->box.front == 0) && (c0->box.back == 1));
+    T(c1 && (c1->box.right == 4) && (c1->box.bottom == 4) && (c1->dst_z == 0));
+    sg_destroy_image(src);
+    sg_destroy_image(dst);
+    teardown();
+}
+
+UTEST(sokol_gfx_d3d11, copy_image_to_image_cube_to_array) {
+    setup();
+    sg_image src = make_copy_image(SG_IMAGETYPE_CUBE, 8, 8, 6, 1, SG_PIXELFORMAT_RGBA8, COPY_SRC_USAGE);
+    sg_image dst = make_copy_image(SG_IMAGETYPE_ARRAY, 8, 8, 6, 1, SG_PIXELFORMAT_RGBA8, COPY_DST_USAGE);
+    d3d11_mock_clear_calls();
+    sg_copy_image_to_image(&(sg_copy_image_to_image_desc){
+        .src = { .image = src, .slice = 2 },
+        .dst = { .image = dst, .slice = 4 },
+        .size = { .num_slices = 2 },
+    });
+    T(no_errors());
+    T(COUNT(COPY_SUBRESOURCE_REGION) == 2);
+    const d3d11_mock_call_t* c0 = NTH(COPY_SUBRESOURCE_REGION, 0);
+    const d3d11_mock_call_t* c1 = NTH(COPY_SUBRESOURCE_REGION, 1);
+    T(c0 && (c0->src_subres == 2) && (c0->dst_subres == 4));
+    T(c1 && (c1->src_subres == 3) && (c1->dst_subres == 5));
+    sg_destroy_image(src);
+    sg_destroy_image(dst);
+    teardown();
+}
+
+UTEST(sokol_gfx_d3d11, copy_image_to_image_3d) {
+    setup();
+    sg_image src = make_copy_image(SG_IMAGETYPE_3D, 8, 8, 8, 2, SG_PIXELFORMAT_RGBA8, COPY_SRC_USAGE);
+    sg_image dst = make_copy_image(SG_IMAGETYPE_3D, 8, 8, 4, 1, SG_PIXELFORMAT_RGBA8, COPY_DST_USAGE);
+    d3d11_mock_clear_calls();
+    // src mip 1 is 4x4x4
+    sg_copy_image_to_image(&(sg_copy_image_to_image_desc){
+        .src = { .image = src, .mip_level = 1, .x = 1, .slice = 1 },
+        .dst = { .image = dst, .x = 2, .y = 3, .slice = 2 },
+        .size = { .width = 3, .height = 4, .num_slices = 2 },
+    });
+    T(no_errors());
+    // 3D textures: one call, depth range in box front/back, dst slice in DstZ
+    T(COUNT(COPY_SUBRESOURCE_REGION) == 1);
+    const d3d11_mock_call_t* c = LAST(COPY_SUBRESOURCE_REGION);
+    T(c && (c->src_subres == 1) && (c->dst_subres == 0));
+    T(c && (c->dst_x == 2) && (c->dst_y == 3) && (c->dst_z == 2));
+    T(c && (c->box.left == 1) && (c->box.right == 4) && (c->box.top == 0) && (c->box.bottom == 4) && (c->box.front == 1) && (c->box.back == 3));
+    sg_destroy_image(src);
+    sg_destroy_image(dst);
+    teardown();
+}
+
+// depth images are copied as whole subresources (no src box)
+UTEST(sokol_gfx_d3d11, copy_image_to_image_depth_whole_subresource) {
+    setup();
+    sg_image src = make_copy_image(SG_IMAGETYPE_2D, 16, 16, 1, 1, SG_PIXELFORMAT_DEPTH_STENCIL, (sg_image_usage){ .depth_stencil_attachment = true, .copy_src = true });
+    sg_image dst = make_copy_image(SG_IMAGETYPE_2D, 16, 16, 1, 1, SG_PIXELFORMAT_DEPTH_STENCIL, COPY_DST_USAGE);
+    T(sg_query_image_state(src) == SG_RESOURCESTATE_VALID);
+    T(sg_query_image_state(dst) == SG_RESOURCESTATE_VALID);
+    d3d11_mock_clear_calls();
+    sg_copy_image_to_image(&(sg_copy_image_to_image_desc){ .src.image = src, .dst.image = dst });
+    T(no_errors());
+    T(COUNT(COPY_SUBRESOURCE_REGION) == 1);
+    const d3d11_mock_call_t* c = LAST(COPY_SUBRESOURCE_REGION);
+    T(c && (c->dst == ntex(dst)) && (c->src == ntex(src)) && !c->has_box);
+    T(c && (c->dst_x == 0) && (c->dst_y == 0) && (c->dst_z == 0));
+    // partial depth copies are rejected
+    reset_log();
+    d3d11_mock_clear_calls();
+    sg_copy_image_to_image(&(sg_copy_image_to_image_desc){ .src.image = src, .dst.image = dst, .size = { .width = 8, .height = 8 } });
+    T(logged(SG_LOGITEM_VALIDATE_COPYIMAGETOIMAGE_WHOLE_MIPLEVEL));
+    T(d3d11_mock_num_calls() == 0);
+    sg_destroy_image(src);
+    sg_destroy_image(dst);
+    teardown();
+}
+
+// block-compressed: the box of a partial-block mip is rounded up to block size
+UTEST(sokol_gfx_d3d11, copy_image_to_image_bc_small_mip_box_roundup) {
+    setup();
+    sg_image src = make_copy_image(SG_IMAGETYPE_2D, 16, 16, 1, 4, SG_PIXELFORMAT_BC1_RGBA, COPY_SRC_USAGE);
+    sg_image dst = make_copy_image(SG_IMAGETYPE_2D, 16, 16, 1, 4, SG_PIXELFORMAT_BC1_RGBA, COPY_DST_USAGE);
+    d3d11_mock_clear_calls();
+    // mip 3 is 2x2, smaller than one 4x4 block
+    sg_copy_image_to_image(&(sg_copy_image_to_image_desc){
+        .src = { .image = src, .mip_level = 3 },
+        .dst = { .image = dst, .mip_level = 3 },
+    });
+    T(no_errors());
+    const d3d11_mock_call_t* c = LAST(COPY_SUBRESOURCE_REGION);
+    T(c && (c->src_subres == 3) && (c->dst_subres == 3) && c->has_box);
+    T(c && (c->box.left == 0) && (c->box.right == 4) && (c->box.top == 0) && (c->box.bottom == 4));
+    // block-aligned subrect in mip 0
+    d3d11_mock_clear_calls();
+    sg_copy_image_to_image(&(sg_copy_image_to_image_desc){
+        .src = { .image = src, .x = 4, .y = 8 },
+        .dst = { .image = dst, .x = 8, .y = 4 },
+        .size = { .width = 8, .height = 4 },
+    });
+    T(no_errors());
+    c = LAST(COPY_SUBRESOURCE_REGION);
+    T(c && (c->dst_x == 8) && (c->dst_y == 4));
+    T(c && (c->box.left == 4) && (c->box.right == 12) && (c->box.top == 8) && (c->box.bottom == 12));
+    sg_destroy_image(src);
+    sg_destroy_image(dst);
+    teardown();
+}
+
+UTEST(sokol_gfx_d3d11, copy_image_to_image_validation_rejects) {
+    setup();
+    sg_image src = make_copy_image(SG_IMAGETYPE_2D, 16, 16, 1, 1, SG_PIXELFORMAT_RGBA8, COPY_SRC_USAGE);
+    sg_image dst = make_copy_image(SG_IMAGETYPE_2D, 16, 16, 1, 1, SG_PIXELFORMAT_RGBA8, COPY_DST_USAGE);
+    sg_image dst_fmt = make_copy_image(SG_IMAGETYPE_2D, 16, 16, 1, 1, SG_PIXELFORMAT_R8, COPY_DST_USAGE);
+    sg_image dst_3d = make_copy_image(SG_IMAGETYPE_3D, 16, 16, 2, 1, SG_PIXELFORMAT_RGBA8, COPY_DST_USAGE);
+    d3d11_mock_clear_calls();
+    // dst has no copy_src usage
+    sg_copy_image_to_image(&(sg_copy_image_to_image_desc){ .src.image = dst, .dst.image = src });
+    T(logged(SG_LOGITEM_VALIDATE_COPYIMAGETOIMAGE_COPY_SRC));
+    reset_log();
+    sg_copy_image_to_image(&(sg_copy_image_to_image_desc){ .src.image = src, .dst.image = dst_fmt });
+    T(logged(SG_LOGITEM_VALIDATE_COPYIMAGETOIMAGE_SRC_VS_DST_FORMAT));
+    reset_log();
+    sg_copy_image_to_image(&(sg_copy_image_to_image_desc){ .src.image = src, .dst.image = dst_3d, .size.num_slices = 1 });
+    T(logged(SG_LOGITEM_VALIDATE_COPYIMAGETOIMAGE_3D_VS_OTHER));
+    reset_log();
+    sg_copy_image_to_image(&(sg_copy_image_to_image_desc){ .src = { .image = src, .x = 8 }, .dst.image = dst, .size.width = 16 });
+    T(logged(SG_LOGITEM_VALIDATE_COPYIMAGETOIMAGE_SRC_WIDTH_OVERFLOW));
+    T(d3d11_mock_num_calls() == 0);
+    sg_destroy_image(src);
+    sg_destroy_image(dst);
+    sg_destroy_image(dst_fmt);
+    sg_destroy_image(dst_3d);
+    teardown();
+}
+
+UTEST(sokol_gfx_d3d11, copy_image_to_image_inside_pass_rejected) {
+    setup();
+    sg_image src = make_copy_image(SG_IMAGETYPE_2D, 16, 16, 1, 1, SG_PIXELFORMAT_RGBA8, COPY_SRC_USAGE);
+    sg_image dst = make_copy_image(SG_IMAGETYPE_2D, 16, 16, 1, 1, SG_PIXELFORMAT_RGBA8, COPY_DST_USAGE);
+    ID3D11RenderTargetView* rtv = d3d11_mock_create_rtv(mock_dev);
+    begin_swapchain_pass(rtv);
+    d3d11_mock_clear_calls();
+    sg_copy_image_to_image(&(sg_copy_image_to_image_desc){ .src.image = src, .dst.image = dst });
+    T(logged(SG_LOGITEM_VALIDATE_COPYIMAGETOIMAGE_INSIDE_PASS));
+    T(COUNT(COPY_SUBRESOURCE_REGION) == 0);
+    sg_end_pass();
+    sg_commit();
+    sg_destroy_image(src);
+    sg_destroy_image(dst);
+    rtv->lpVtbl->Release(rtv);
+    teardown();
+}
+
+//------------------------------------------------------------------------------
 //  image creation => D3D11_TEXTURE2D_DESC / D3D11_TEXTURE3D_DESC
 //------------------------------------------------------------------------------
 static const d3d11_mock_call_t* make_image_get_create(const sg_image_desc* desc, sg_image* out_img) {
@@ -1684,7 +1919,7 @@ UTEST(sokol_gfx_d3d11, image_tex2d_desc_variants) {
     sg_destroy_image(img);
     // BC3 compressed
     c = make_image_get_create(&(sg_image_desc){
-        .width = 16, .height = 16, .pixel_format = SG_PIXELFORMAT_BC3_RGBA, .data.mip_levels[0] = { pattern, 256 },
+        .width = 16, .height = 16, .pixel_format = SG_PIXELFORMAT_BC3_RGBA, .data = { pattern, 256 },
     }, &img);
     T(c && (c->tex2d_desc.Format == DXGI_FORMAT_BC3_UNORM) && c->has_init_data && (c->src_row_pitch == 64));
     sg_destroy_image(img);
@@ -1699,7 +1934,7 @@ UTEST(sokol_gfx_d3d11, image_init_data_pitches) {
     // 2D with 2 mips: first subresource points at mip0 data, row pitch, no slice pitch
     const d3d11_mock_call_t* c = make_image_get_create(&(sg_image_desc){
         .width = 16, .height = 16, .num_mipmaps = 2, .pixel_format = SG_PIXELFORMAT_RGBA8,
-        .data.mip_levels = { [0] = { pattern, 1024 }, [1] = { pattern + 1024, 256 } },
+        .data = { pattern, 1024 + 256 },
     }, &img);
     T(no_errors() && (sg_query_image_state(img) == SG_RESOURCESTATE_VALID));
     T(c && c->has_init_data && (c->src_data == pattern) && (c->src_row_pitch == 64) && (c->src_depth_pitch == 0));
@@ -1707,7 +1942,7 @@ UTEST(sokol_gfx_d3d11, image_init_data_pitches) {
     // array: per-slice data is split out of the mip-level data
     c = make_image_get_create(&(sg_image_desc){
         .type = SG_IMAGETYPE_ARRAY, .width = 4, .height = 4, .num_slices = 3, .pixel_format = SG_PIXELFORMAT_RGBA8,
-        .data.mip_levels[0] = { pattern, 3 * 64 },
+        .data = { pattern, 3 * 64 },
     }, &img);
     T(c && c->has_init_data && (c->src_data == pattern) && (c->src_row_pitch == 16) && (c->src_depth_pitch == 0));
     T(c && (c->tex2d_desc.ArraySize == 3));
@@ -1715,7 +1950,7 @@ UTEST(sokol_gfx_d3d11, image_init_data_pitches) {
     // 3D: slice pitch is set
     c = make_image_get_create(&(sg_image_desc){
         .type = SG_IMAGETYPE_3D, .width = 8, .height = 8, .num_slices = 4, .pixel_format = SG_PIXELFORMAT_RGBA8,
-        .data.mip_levels[0] = { pattern, 1024 },
+        .data = { pattern, 1024 },
     }, &img);
     T(no_errors() && (sg_query_image_state(img) == SG_RESOURCESTATE_VALID));
     T(c && (c->dst == sg_d3d11_query_image_info(img).tex3d) && (c->dst == ntex(img)));
@@ -2342,7 +2577,7 @@ UTEST(sokol_gfx_d3d11, apply_bindings_render_srvs_and_samplers) {
     });
     sg_buffer vbuf = sg_make_buffer(&(sg_buffer_desc){ .data = { pattern, 36 } });
     sg_buffer sbuf = sg_make_buffer(&(sg_buffer_desc){ .usage.storage_buffer = true, .data = { pattern, 256 } });
-    sg_image img = sg_make_image(&(sg_image_desc){ .width = 4, .height = 4, .pixel_format = SG_PIXELFORMAT_RGBA8, .data.mip_levels[0] = { pattern, 64 } });
+    sg_image img = sg_make_image(&(sg_image_desc){ .width = 4, .height = 4, .pixel_format = SG_PIXELFORMAT_RGBA8, .data = { pattern, 64 } });
     sg_view tex_view = sg_make_view(&(sg_view_desc){ .texture.image = img });
     sg_view sbuf_view = sg_make_view(&(sg_view_desc){ .storage_buffer.buffer = sbuf });
     sg_sampler smp = sg_make_sampler(&(sg_sampler_desc){ .min_filter = SG_FILTER_LINEAR, .mag_filter = SG_FILTER_LINEAR });
@@ -2959,7 +3194,7 @@ UTEST(sokol_gfx_d3d11, shader_hlsl_register_out_of_range) {
     reset_log();
     shd = sg_make_shader(&(sg_shader_desc){ .vertex_func = vs, .fragment_func = fs,
         .views[0].texture = { .stage = SG_SHADERSTAGE_FRAGMENT, .image_type = SG_IMAGETYPE_2D, .sample_type = SG_IMAGESAMPLETYPE_FLOAT },
-        .samplers[0] = { .stage = SG_SHADERSTAGE_FRAGMENT, .sampler_type = SG_SAMPLERTYPE_FILTERING, .hlsl_register_s_n = 12 },
+        .samplers[0] = { .stage = SG_SHADERSTAGE_FRAGMENT, .sampler_type = SG_SAMPLERTYPE_FILTERING, .hlsl_register_s_n = 14 },
         .texture_sampler_pairs[0] = { .stage = SG_SHADERSTAGE_FRAGMENT, .view_slot = 0, .sampler_slot = 0 } });
     T((sg_query_shader_state(shd) == SG_RESOURCESTATE_FAILED) && logged(SG_LOGITEM_D3D11_SAMPLER_HLSL_REGISTER_S_OUT_OF_RANGE));
     sg_destroy_shader(shd);
@@ -2979,6 +3214,408 @@ UTEST(sokol_gfx_d3d11, shader_constant_buffer_create_fail) {
     T(logged(SG_LOGITEM_D3D11_CREATE_CONSTANT_BUFFER_FAILED));
     sg_destroy_shader(shd);
     T(d3d11_mock_live_object_count() == before);
+    teardown();
+}
+
+//------------------------------------------------------------------------------
+//  draw / dispatch indirect
+//------------------------------------------------------------------------------
+// call log index of the n-th call of a kind, -1 if there are fewer
+static int call_index(d3d11_mock_call_kind_t kind, int n) {
+    for (int i = 0; i < d3d11_mock_num_calls(); i++) {
+        if (d3d11_mock_get_call(i)->kind == kind) {
+            if (n == 0) { return i; }
+            n--;
+        }
+    }
+    return -1;
+}
+#define IDX(kind, n) call_index(D3D11_MOCK_CALL_##kind, n)
+
+// true if a call of a kind is in the call log between index first and last (exclusive)
+static bool has_call_between(d3d11_mock_call_kind_t kind, int first, int last) {
+    for (int i = first + 1; i < last; i++) {
+        if (d3d11_mock_get_call(i)->kind == kind) { return true; }
+    }
+    return false;
+}
+
+// true if c is an indirect call the D3D11 runtime accepts, on the native buffer of buf at offset
+static bool check_indirect_call(const d3d11_mock_call_t* c, sg_buffer buf, UINT offset) {
+    return c && (c->result == S_OK) && (c->dst == nbuf(buf)) && (c->args[0] == offset)
+        && (0 != (c->buffer_desc.MiscFlags & D3D11_RESOURCE_MISC_DRAWINDIRECT_ARGS));
+}
+
+static int count_direct_draws(void) {
+    return COUNT(DRAW) + COUNT(DRAW_INSTANCED) + COUNT(DRAW_INDEXED) + COUNT(DRAW_INDEXED_INSTANCED);
+}
+
+static sg_pipeline make_draw_pipeline(sg_shader shd, sg_index_type index_type) {
+    return sg_make_pipeline(&(sg_pipeline_desc){
+        .shader = shd, .index_type = index_type,
+        .layout = { .attrs = { [0] = { .format = SG_VERTEXFORMAT_FLOAT3 }, [1] = { .format = SG_VERTEXFORMAT_UBYTE4N } } },
+        .depth.pixel_format = SG_PIXELFORMAT_NONE,
+    });
+}
+
+static sg_pipeline make_compute_pipeline(void) {
+    return sg_make_pipeline(&(sg_pipeline_desc){
+        .shader = sg_make_shader(&(sg_shader_desc){ .compute_func = { .source = "cs", .d3d11_target = "cs_5_0" } }),
+        .compute = true,
+    });
+}
+
+// compute pipeline with a read/write storage buffer in register u0
+static sg_pipeline make_rw_sbuf_compute_pipeline(void) {
+    return sg_make_pipeline(&(sg_pipeline_desc){
+        .shader = sg_make_shader(&(sg_shader_desc){
+            .compute_func = { .source = "cs", .d3d11_target = "cs_5_0" },
+            .views[0] = { .storage_buffer = { .stage = SG_SHADERSTAGE_COMPUTE, .readonly = false, .hlsl_register_u_n = 0 } },
+        }),
+        .compute = true,
+    });
+}
+
+static sg_buffer make_vertex_buffer(void) {
+    static const float verts[24] = {0};
+    return sg_make_buffer(&(sg_buffer_desc){ .data = SG_RANGE(verts) });
+}
+
+UTEST(sokol_gfx_d3d11, buffer_staging_vs_indirect_rejected) {
+    setup();
+    d3d11_mock_clear_calls();
+    sg_buffer buf = sg_make_buffer(&(sg_buffer_desc){
+        .size = 64, .usage = { .staging_buffer = true, .indirect_buffer = true, .copy_src = true, .write_transient = true },
+    });
+    T(sg_query_buffer_state(buf) == SG_RESOURCESTATE_FAILED);
+    T(logged(SG_LOGITEM_VALIDATE_BUFFERDESC_STAGING_VS_INDIRECTBUFFER));
+    T(COUNT(CREATE_BUFFER) == 0);
+    sg_destroy_buffer(buf);
+    teardown();
+}
+
+UTEST(sokol_gfx_d3d11, draw_indirect_non_indexed) {
+    setup();
+    ID3D11RenderTargetView* rtv = d3d11_mock_create_rtv(mock_dev);
+    sg_pipeline pip = make_draw_pipeline(make_test_shader(), SG_INDEXTYPE_NONE);
+    sg_buffer vbuf = make_vertex_buffer();
+    const sg_draw_indirect_args draw_args[2] = { { 3, 1, 0, 0 }, { 6, 2, 3, 1 } };
+    sg_buffer args = sg_make_buffer(&(sg_buffer_desc){ .usage.indirect_buffer = true, .data = SG_RANGE(draw_args) });
+    d3d11_mock_clear_calls();
+    begin_swapchain_pass(rtv);
+    sg_apply_pipeline(pip);
+    sg_apply_bindings(&(sg_bindings){ .vertex_buffers[0] = vbuf });
+    sg_draw_indirect(args, 0);
+    sg_draw_indirect(args, (int)sizeof(sg_draw_indirect_args));
+    sg_end_pass();
+    sg_commit();
+    T(no_errors());
+    T(COUNT(DRAW_INSTANCED_INDIRECT) == 2);
+    T(check_indirect_call(NTH(DRAW_INSTANCED_INDIRECT, 0), args, 0));
+    T(check_indirect_call(NTH(DRAW_INSTANCED_INDIRECT, 1), args, 16));
+    T(COUNT(DRAW_INDEXED_INSTANCED_INDIRECT) == 0);
+    T(count_direct_draws() == 0);
+    // vertex buffer is bound and index buffer slot is cleared before the draw
+    T(LAST(IA_SET_VERTEX_BUFFERS) && (LAST(IA_SET_VERTEX_BUFFERS)->dst == nbuf(vbuf)));
+    T(LAST(IA_SET_INDEX_BUFFER) && (LAST(IA_SET_INDEX_BUFFER)->dst == NULL));
+    T(IDX(IA_SET_VERTEX_BUFFERS, 0) < IDX(DRAW_INSTANCED_INDIRECT, 0));
+    rtv->lpVtbl->Release(rtv);
+    teardown();
+}
+
+UTEST(sokol_gfx_d3d11, draw_indirect_indexed_then_non_indexed) {
+    setup();
+    ID3D11RenderTargetView* rtv = d3d11_mock_create_rtv(mock_dev);
+    sg_shader shd = make_test_shader();
+    sg_pipeline indexed_pip = make_draw_pipeline(shd, SG_INDEXTYPE_UINT32);
+    sg_pipeline pip = make_draw_pipeline(shd, SG_INDEXTYPE_NONE);
+    sg_buffer vbuf = make_vertex_buffer();
+    static const uint32_t indices[8] = { 0, 1, 2, 0, 2, 3, 0, 0 };
+    sg_buffer ibuf = sg_make_buffer(&(sg_buffer_desc){ .usage.index_buffer = true, .data = SG_RANGE(indices) });
+    const sg_draw_indirect_indexed_args draw_args[2] = { { 6, 1, 0, 0, 0 }, { 3, 4, 2, -1, 2 } };
+    sg_buffer args = sg_make_buffer(&(sg_buffer_desc){ .usage.indirect_buffer = true, .data = SG_RANGE(draw_args) });
+    d3d11_mock_clear_calls();
+    begin_swapchain_pass(rtv);
+    sg_apply_pipeline(indexed_pip);
+    sg_apply_bindings(&(sg_bindings){ .vertex_buffers[0] = vbuf, .index_buffer = ibuf, .index_buffer_offset = 8 });
+    sg_draw_indirect(args, 0);
+    sg_draw_indirect(args, (int)sizeof(sg_draw_indirect_indexed_args));
+    // a non-indexed pipeline in the same pass switches to DrawInstancedIndirect
+    sg_apply_pipeline(pip);
+    sg_apply_bindings(&(sg_bindings){ .vertex_buffers[0] = vbuf });
+    sg_draw_indirect(args, 4);
+    sg_end_pass();
+    sg_commit();
+    T(no_errors());
+    T(COUNT(DRAW_INDEXED_INSTANCED_INDIRECT) == 2);
+    T(check_indirect_call(NTH(DRAW_INDEXED_INSTANCED_INDIRECT, 0), args, 0));
+    T(check_indirect_call(NTH(DRAW_INDEXED_INSTANCED_INDIRECT, 1), args, 20));
+    T(COUNT(DRAW_INSTANCED_INDIRECT) == 1);
+    T(check_indirect_call(LAST(DRAW_INSTANCED_INDIRECT), args, 4));
+    T(count_direct_draws() == 0);
+    // index buffer (format + offset) comes from sg_apply_bindings()
+    const d3d11_mock_call_t* c = NTH(IA_SET_INDEX_BUFFER, 0);
+    T(c && (c->dst == nbuf(ibuf)) && (c->args[0] == DXGI_FORMAT_R32_UINT) && (c->args[1] == 8));
+    T(IDX(IA_SET_INDEX_BUFFER, 0) < IDX(DRAW_INDEXED_INSTANCED_INDIRECT, 0));
+    T(IDX(DRAW_INDEXED_INSTANCED_INDIRECT, 1) < IDX(DRAW_INSTANCED_INDIRECT, 0));
+    rtv->lpVtbl->Release(rtv);
+    teardown();
+}
+
+// a compute pass writes the args through an UAV, a render pass reads them
+UTEST(sokol_gfx_d3d11, draw_indirect_args_written_by_compute) {
+    setup();
+    ID3D11RenderTargetView* rtv = d3d11_mock_create_rtv(mock_dev);
+    sg_pipeline cpip = make_rw_sbuf_compute_pipeline();
+    sg_pipeline pip = make_draw_pipeline(make_test_shader(), SG_INDEXTYPE_NONE);
+    sg_buffer vbuf = make_vertex_buffer();
+    sg_buffer args = sg_make_buffer(&(sg_buffer_desc){
+        .usage = { .storage_buffer = true, .indirect_buffer = true },
+        .size = sizeof(sg_draw_indirect_args),
+    });
+    sg_view args_view = sg_make_view(&(sg_view_desc){ .storage_buffer.buffer = args });
+    d3d11_mock_clear_calls();
+    sg_begin_pass(&(sg_pass){ .compute = true });
+    sg_apply_pipeline(cpip);
+    sg_apply_bindings(&(sg_bindings){ .views[0] = args_view });
+    sg_dispatch(1, 1, 1);
+    sg_end_pass();
+    begin_swapchain_pass(rtv);
+    sg_apply_pipeline(pip);
+    sg_apply_bindings(&(sg_bindings){ .vertex_buffers[0] = vbuf });
+    sg_draw_indirect(args, 0);
+    sg_end_pass();
+    sg_commit();
+    T(no_errors());
+    const d3d11_mock_call_t* c = LAST(CS_SET_UNORDERED_ACCESS_VIEWS);
+    T(c && (c->ptrs[0] == nuav(args_view)));
+    c = LAST(DRAW_INSTANCED_INDIRECT);
+    T(check_indirect_call(c, args, 0));
+    T(c && (c->buffer_desc.BindFlags == (D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_UNORDERED_ACCESS)));
+    // a ClearState() between the passes unbinds the UAV before the args are
+    // read, and the render pass doesn't bind UAVs again
+    const int disp = IDX(DISPATCH, 0);
+    const int draw = IDX(DRAW_INSTANCED_INDIRECT, 0);
+    T((disp >= 0) && (draw > disp));
+    T(has_call_between(D3D11_MOCK_CALL_CLEAR_STATE, disp, draw));
+    T(!has_call_between(D3D11_MOCK_CALL_CS_SET_UNORDERED_ACCESS_VIEWS, disp, draw));
+    T(COUNT(OM_SET_RENDER_TARGETS_AND_UNORDERED_ACCESS_VIEWS) == 0);
+    rtv->lpVtbl->Release(rtv);
+    teardown();
+}
+
+UTEST(sokol_gfx_d3d11, dispatch_indirect) {
+    setup();
+    sg_pipeline pip = make_compute_pipeline();
+    const sg_dispatch_indirect_args dispatch_args[2] = { { 2, 3, 4 }, { 5, 6, 7 } };
+    sg_buffer args = sg_make_buffer(&(sg_buffer_desc){ .usage.indirect_buffer = true, .data = SG_RANGE(dispatch_args) });
+    d3d11_mock_clear_calls();
+    sg_begin_pass(&(sg_pass){ .compute = true });
+    sg_apply_pipeline(pip);
+    sg_dispatch_indirect(args, 0);
+    sg_dispatch_indirect(args, (int)sizeof(sg_dispatch_indirect_args));
+    sg_dispatch(1, 2, 3);
+    sg_end_pass();
+    sg_commit();
+    T(no_errors());
+    T(COUNT(DISPATCH_INDIRECT) == 2);
+    T(check_indirect_call(NTH(DISPATCH_INDIRECT, 0), args, 0));
+    T(check_indirect_call(NTH(DISPATCH_INDIRECT, 1), args, 12));
+    // a direct dispatch after indirect dispatches still takes the direct path
+    T(COUNT(DISPATCH) == 1);
+    const d3d11_mock_call_t* c = LAST(DISPATCH);
+    T(c && (c->args[0] == 1) && (c->args[1] == 2) && (c->args[2] == 3));
+    T(IDX(DISPATCH_INDIRECT, 1) < IDX(DISPATCH, 0));
+    // render-stage draws are not touched
+    T(COUNT(DRAW_INSTANCED_INDIRECT) == 0);
+    T(COUNT(DRAW_INDEXED_INSTANCED_INDIRECT) == 0);
+    teardown();
+}
+
+// a compute pass writes the args through an UAV, the next compute pass reads them
+UTEST(sokol_gfx_d3d11, dispatch_indirect_args_written_by_compute) {
+    setup();
+    sg_pipeline rw_pip = make_rw_sbuf_compute_pipeline();
+    sg_pipeline pip = make_compute_pipeline();
+    sg_buffer args = sg_make_buffer(&(sg_buffer_desc){
+        .usage = { .storage_buffer = true, .indirect_buffer = true },
+        .size = sizeof(sg_dispatch_indirect_args),
+    });
+    sg_view args_view = sg_make_view(&(sg_view_desc){ .storage_buffer.buffer = args });
+    d3d11_mock_clear_calls();
+    sg_begin_pass(&(sg_pass){ .compute = true });
+    sg_apply_pipeline(rw_pip);
+    sg_apply_bindings(&(sg_bindings){ .views[0] = args_view });
+    sg_dispatch(1, 1, 1);
+    sg_end_pass();
+    sg_begin_pass(&(sg_pass){ .compute = true });
+    sg_apply_pipeline(pip);
+    sg_dispatch_indirect(args, 0);
+    sg_end_pass();
+    sg_commit();
+    T(no_errors());
+    T(LAST(CS_SET_UNORDERED_ACCESS_VIEWS) && (LAST(CS_SET_UNORDERED_ACCESS_VIEWS)->ptrs[0] == nuav(args_view)));
+    T(check_indirect_call(LAST(DISPATCH_INDIRECT), args, 0));
+    const int disp = IDX(DISPATCH, 0);
+    const int disp_indirect = IDX(DISPATCH_INDIRECT, 0);
+    T((disp >= 0) && (disp_indirect > disp));
+    T(has_call_between(D3D11_MOCK_CALL_CLEAR_STATE, disp, disp_indirect));
+    T(!has_call_between(D3D11_MOCK_CALL_CS_SET_UNORDERED_ACCESS_VIEWS, disp, disp_indirect));
+    teardown();
+}
+
+// write_transient args: Map(WRITE_DISCARD) before the draw in each frame,
+// a write after the indirect draw is rejected and doesn't reach Map()
+UTEST(sokol_gfx_d3d11, draw_indirect_write_transient) {
+    setup();
+    ID3D11RenderTargetView* rtv = d3d11_mock_create_rtv(mock_dev);
+    sg_pipeline pip = make_draw_pipeline(make_test_shader(), SG_INDEXTYPE_NONE);
+    sg_buffer vbuf = make_vertex_buffer();
+    sg_buffer args = sg_make_buffer(&(sg_buffer_desc){ .usage = { .indirect_buffer = true, .write_transient = true }, .size = 32 });
+    const void* nargs = nbuf(args);
+    for (int frame = 0; frame < 2; frame++) {
+        const sg_draw_indirect_args draw_args = { .num_elements = (uint32_t)(3 + frame), .num_instances = 1 };
+        reset_log();
+        d3d11_mock_clear_calls();
+        sg_write_buffer_transient(&(sg_write_buffer_desc){ .src.data = SG_RANGE(draw_args), .dst.buffer = args });
+        begin_swapchain_pass(rtv);
+        sg_apply_pipeline(pip);
+        sg_apply_bindings(&(sg_bindings){ .vertex_buffers[0] = vbuf });
+        sg_draw_indirect(args, 0);
+        T(no_errors());
+        sg_write_buffer_transient(&(sg_write_buffer_desc){ .src.data = SG_RANGE(draw_args), .dst.buffer = args });
+        T(logged(SG_LOGITEM_VALIDATE_WRITEBUFFERTRANSIENT_WRITE_BEFORE_INDIRECT));
+        sg_end_pass();
+        sg_commit();
+        T(COUNT(MAP) == 1);
+        T(COUNT(UNMAP) == 1);
+        const d3d11_mock_call_t* c = LAST(MAP);
+        T(c && (c->dst == nargs) && (c->map_type == D3D11_MAP_WRITE_DISCARD));
+        size_t size = 0;
+        const void* mapped = d3d11_mock_mapped_data(nargs, &size);
+        T(mapped && (size >= sizeof(draw_args)) && (0 == memcmp(mapped, &draw_args, sizeof(draw_args))));
+        c = LAST(DRAW_INSTANCED_INDIRECT);
+        T(check_indirect_call(c, args, 0));
+        T(c && (c->buffer_desc.Usage == D3D11_USAGE_DYNAMIC));
+        T(IDX(UNMAP, 0) < IDX(DRAW_INSTANCED_INDIRECT, 0));
+    }
+    rtv->lpVtbl->Release(rtv);
+    teardown();
+}
+
+UTEST(sokol_gfx_d3d11, dispatch_indirect_write_transient) {
+    setup();
+    sg_pipeline pip = make_compute_pipeline();
+    sg_buffer args = sg_make_buffer(&(sg_buffer_desc){ .usage = { .indirect_buffer = true, .write_transient = true }, .size = 24 });
+    const sg_dispatch_indirect_args dispatch_args = { 8, 4, 1 };
+    d3d11_mock_clear_calls();
+    sg_write_buffer_transient(&(sg_write_buffer_desc){ .src.data = SG_RANGE(dispatch_args), .dst = { .buffer = args, .offset = 12 } });
+    sg_begin_pass(&(sg_pass){ .compute = true });
+    sg_apply_pipeline(pip);
+    sg_dispatch_indirect(args, 12);
+    sg_end_pass();
+    sg_commit();
+    T(no_errors());
+    size_t size = 0;
+    const uint8_t* mapped = (const uint8_t*)d3d11_mock_mapped_data(nbuf(args), &size);
+    T(mapped && (size >= 24) && (0 == memcmp(mapped + 12, &dispatch_args, sizeof(dispatch_args))));
+    const d3d11_mock_call_t* c = LAST(DISPATCH_INDIRECT);
+    T(check_indirect_call(c, args, 12));
+    T(c && (c->buffer_desc.Usage == D3D11_USAGE_DYNAMIC));
+    T(IDX(UNMAP, 0) < IDX(DISPATCH_INDIRECT, 0));
+    teardown();
+}
+
+// failed validation, failed buffers and skipped draws must not reach D3D11
+UTEST(sokol_gfx_d3d11, draw_dispatch_indirect_rejected) {
+    setup();
+    ID3D11RenderTargetView* rtv = d3d11_mock_create_rtv(mock_dev);
+    sg_pipeline pip = make_draw_pipeline(make_test_shader(), SG_INDEXTYPE_NONE);
+    sg_pipeline cpip = make_compute_pipeline();
+    sg_buffer vbuf = make_vertex_buffer();
+    fill_pattern();
+    sg_buffer args = sg_make_buffer(&(sg_buffer_desc){ .usage.indirect_buffer = true, .data = { pattern, 32 } });
+    sg_buffer tra_args = sg_make_buffer(&(sg_buffer_desc){ .usage = { .indirect_buffer = true, .write_transient = true }, .size = 32 });
+    d3d11_mock_fail_next_create(1);
+    sg_buffer failed_args = sg_make_buffer(&(sg_buffer_desc){ .usage.indirect_buffer = true, .data = { pattern, 32 } });
+    T(sg_query_buffer_state(failed_args) == SG_RESOURCESTATE_FAILED);
+    T(logged(SG_LOGITEM_D3D11_CREATE_BUFFER_FAILED));
+    d3d11_mock_clear_calls();
+    reset_log();
+    begin_swapchain_pass(rtv);
+    sg_apply_pipeline(pip);
+    sg_apply_bindings(&(sg_bindings){ .vertex_buffers[0] = vbuf });
+    sg_draw_indirect(args, 2);
+    T(logged(SG_LOGITEM_VALIDATE_DRAW_INDIRECT_OFFSET_MULTIPLE_4));
+    sg_draw_indirect(args, 20);
+    T(logged(SG_LOGITEM_VALIDATE_DRAW_INDIRECT_OFFSET_RANGE));
+    sg_draw_indirect(vbuf, 0);
+    T(logged(SG_LOGITEM_VALIDATE_DRAW_INDIRECT_BUFFER_USAGE));
+    sg_draw_indirect(tra_args, 0);
+    T(logged(SG_LOGITEM_VALIDATE_DRAW_INDIRECT_BUFFER_WRITE_BUFFER_TRANSIENT_MISSING));
+    sg_draw_indirect(failed_args, 0);
+    sg_end_pass();
+    sg_begin_pass(&(sg_pass){ .compute = true });
+    sg_apply_pipeline(cpip);
+    sg_dispatch_indirect(args, 24);
+    T(logged(SG_LOGITEM_VALIDATE_DISPATCH_INDIRECT_OFFSET_RANGE));
+    sg_dispatch_indirect(tra_args, 0);
+    T(logged(SG_LOGITEM_VALIDATE_DISPATCH_INDIRECT_BUFFER_WRITE_BUFFER_TRANSIENT_MISSING));
+    sg_dispatch_indirect(failed_args, 0);
+    sg_end_pass();
+    sg_commit();
+    T(COUNT(DRAW_INSTANCED_INDIRECT) == 0);
+    T(COUNT(DRAW_INDEXED_INSTANCED_INDIRECT) == 0);
+    T(COUNT(DISPATCH_INDIRECT) == 0);
+    rtv->lpVtbl->Release(rtv);
+    teardown();
+}
+
+UTEST(sokol_gfx_d3d11, draw_dispatch_indirect_frame_stats) {
+    setup();
+    ID3D11RenderTargetView* rtv = d3d11_mock_create_rtv(mock_dev);
+    sg_shader shd = make_test_shader();
+    sg_pipeline indexed_pip = make_draw_pipeline(shd, SG_INDEXTYPE_UINT16);
+    sg_pipeline pip = make_draw_pipeline(shd, SG_INDEXTYPE_NONE);
+    sg_pipeline cpip = make_compute_pipeline();
+    sg_buffer vbuf = make_vertex_buffer();
+    static const uint16_t indices[4] = { 0, 1, 2, 0 };
+    sg_buffer ibuf = sg_make_buffer(&(sg_buffer_desc){ .usage.index_buffer = true, .data = SG_RANGE(indices) });
+    fill_pattern();
+    sg_buffer args = sg_make_buffer(&(sg_buffer_desc){ .usage.indirect_buffer = true, .data = { pattern, 64 } });
+    sg_enable_stats();
+    begin_swapchain_pass(rtv);
+    sg_apply_pipeline(indexed_pip);
+    sg_apply_bindings(&(sg_bindings){ .vertex_buffers[0] = vbuf, .index_buffer = ibuf });
+    sg_draw_indirect(args, 0);
+    sg_apply_pipeline(pip);
+    sg_apply_bindings(&(sg_bindings){ .vertex_buffers[0] = vbuf });
+    sg_draw_indirect(args, 0);
+    sg_draw_indirect(args, 16);
+    sg_end_pass();
+    sg_begin_pass(&(sg_pass){ .compute = true });
+    sg_apply_pipeline(cpip);
+    sg_dispatch(1, 1, 1);
+    sg_dispatch_indirect(args, 0);
+    sg_dispatch_indirect(args, 12);
+    sg_end_pass();
+    sg_commit();
+    T(no_errors());
+    const sg_stats stats = sg_query_stats();
+    const sg_frame_stats_d3d11* d3d11 = &stats.prev_frame.d3d11;
+    T(stats.prev_frame.num_draw_indirect == 3);
+    T(stats.prev_frame.num_dispatch_indirect == 2);
+    T(d3d11->draw.num_draw_indexed_instanced_indirect == 1);
+    T(d3d11->draw.num_draw_instanced_indirect == 2);
+    T(d3d11->dispatch.num_dispatch == 1);
+    T(d3d11->dispatch.num_dispatch_indirect == 2);
+    // indirect draws don't count as direct draws
+    T(d3d11->draw.num_draw == 0);
+    T(d3d11->draw.num_draw_instanced == 0);
+    T(d3d11->draw.num_draw_indexed == 0);
+    T(d3d11->draw.num_draw_indexed_instanced == 0);
+    sg_disable_stats();
+    rtv->lpVtbl->Release(rtv);
     teardown();
 }
 

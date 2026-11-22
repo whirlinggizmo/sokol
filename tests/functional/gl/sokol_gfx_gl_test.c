@@ -32,6 +32,8 @@
 //    - View creation (texture / attachment / MSAA) _sg_gl_create_view
 //    - Pass begin/end (swapchain, offscreen, MSAA) _sg_gl_begin_pass / _sg_gl_end_pass
 //    - Draw / dispatch                             _sg_gl_draw / _sg_gl_dispatch
+//    - Draw / dispatch indirect                    _sg_gl_draw_indirect / _sg_gl_dispatch_indirect
+//    - Indirect bind points in the state cache     _sg_gl_cache_bind_buffer / _sg_gl_cache_clear_buffer_bindings
 //    - Resource writes (transient / unsealed)      _sg_gl_write_* / _sg_gl_write_miplevel_data
 //    - Resource copies                             _sg_gl_copy_buffer_to_buffer / _sg_gl_copy_buffer_to_image
 //    - Compute memory barriers                     _sg_gl_handle_memory_barriers
@@ -65,12 +67,17 @@
 // compiles everywhere.
 //
 // The thresholds must match the feature macro block in tests/mocks/gl/gl.h.
+//
+// TEST_HAS_COPYIMAGE_RELAXED: sg_copy_image_to_image() uses glCopyImageSubData
+// (GL 4.3 and GLES 3.2), else glBlitFramebuffer.
 #if defined(SOKOL_GLCORE)
     #define TEST_HAS_COMPUTE    (GL_MOCK_VERSION >= 430)
     #define TEST_HAS_TEXSTORAGE (GL_MOCK_VERSION >= 420)
+    #define TEST_HAS_COPYIMAGE_RELAXED (GL_MOCK_VERSION >= 430)
 #else
     #define TEST_HAS_COMPUTE    (GL_MOCK_VERSION >= 310)
     #define TEST_HAS_TEXSTORAGE (1)
+    #define TEST_HAS_COPYIMAGE_RELAXED (GL_MOCK_VERSION >= 320)
 #endif
 
 // Apple GL driver workaround gate, also keyed on the mock option and never on
@@ -177,12 +184,13 @@ UTEST(sokol_gfx_gl, backend_and_version) {
 
 UTEST(sokol_gfx_gl, setup_creates_vao_and_framebuffer) {
     setup();
-    // setup creates one 'global' vertex array object and one framebuffer
+    // setup creates one 'global' vertex array object, one 'global' framebuffer
+    // and two framebuffers for sg_copy_image_to_image()
     T(gl_mock_live_objects(GL_MOCK_OBJ_VERTEXARRAY) == 1);
-    T(gl_mock_live_objects(GL_MOCK_OBJ_FRAMEBUFFER) == 1);
+    T(gl_mock_live_objects(GL_MOCK_OBJ_FRAMEBUFFER) == 3);
     T(gl_mock_bindings()->vertex_array != 0);
     T(gl_mock_count_calls(GL_MOCK_FUNC_glGenVertexArrays) == 1);
-    T(gl_mock_count_calls(GL_MOCK_FUNC_glGenFramebuffers) == 1);
+    T(gl_mock_count_calls(GL_MOCK_FUNC_glGenFramebuffers) == 3);
     // GL_UNPACK_ALIGNMENT is set to 1 for tightly packed pixel data
     T(gl_mock_render_state()->unpack_alignment == 1);
     #if defined(SOKOL_GLCORE)
@@ -248,6 +256,7 @@ UTEST(sokol_gfx_gl, features) {
         T(f.gl_texture_views == (GL_MOCK_VERSION >= 430));
         T(f.draw_base_vertex);          // GLCORE is always >= 3.2
         T(f.draw_base_instance == (GL_MOCK_VERSION >= 420));
+        T(f.draw_indirect_base_instance == (GL_MOCK_VERSION >= 420));
     #else
         T(!f.image_clamp_to_border);
         T(f.compute == (GL_MOCK_VERSION >= 310));
@@ -255,8 +264,11 @@ UTEST(sokol_gfx_gl, features) {
         T(!f.msaa_texture_bindings);
         T(f.draw_base_vertex == (GL_MOCK_VERSION >= 320));
         T(!f.draw_base_instance);
+        T(!f.draw_indirect_base_instance);
         T(!f.dual_source_blending);
     #endif
+    // glDrawElementsIndirect has no index buffer offset
+    T(!f.draw_indirect_index_buffer_offset);
     T(!f.mrt_independent_blend_state);
     T(f.vertexformat_int10_n2);
     T(f.copy_buffer_to_image_relaxed_buffer_type);
@@ -335,13 +347,13 @@ UTEST(sokol_gfx_gl, buffer_create_destroy) {
 
 UTEST(sokol_gfx_gl, image_create_destroy) {
     setup();
-    // an immutable image uses a single texture slot
+    // an image with initial data uses a single texture slot
     static uint32_t pixels[8 * 8];
     sg_image img = sg_make_image(&(sg_image_desc){
         .width = 8,
         .height = 8,
         .pixel_format = SG_PIXELFORMAT_RGBA8,
-        .data.mip_levels[0] = SG_RANGE(pixels),
+        .data = SG_RANGE(pixels),
     });
     T(sg_query_image_state(img) == SG_RESOURCESTATE_VALID);
     T(gl_mock_live_objects(GL_MOCK_OBJ_TEXTURE) == 1);
@@ -606,13 +618,12 @@ UTEST(sokol_gfx_gl, image_3d_takes_texstorage3d_or_teximage3d) {
 
 UTEST(sokol_gfx_gl, image_cube_uses_texture_cube_map_target) {
     setup();
-    static uint32_t face_pixels[8 * 8];
+    static uint32_t face_pixels[8 * 8 * 6];
     sg_image img = sg_make_image(&(sg_image_desc){
         .type = SG_IMAGETYPE_CUBE,
         .width = 8, .height = 8,
         .pixel_format = SG_PIXELFORMAT_RGBA8,
-        .data.mip_levels[0].ptr = face_pixels,
-        .data.mip_levels[0].size = sizeof(face_pixels) * 6,
+        .data = SG_RANGE(face_pixels),
     });
     T(sg_query_image_state(img) == SG_RESOURCESTATE_VALID);
     const gl_mock_call_t* bind = gl_mock_last_call(GL_MOCK_FUNC_glBindTexture);
@@ -693,7 +704,7 @@ UTEST(sokol_gfx_gl, image_compressed_uses_compressed_upload) {
     sg_image img = sg_make_image(&(sg_image_desc){
         .width = 8, .height = 8,
         .pixel_format = SG_PIXELFORMAT_BC1_RGBA,
-        .data.mip_levels[0] = SG_RANGE(bc1),
+        .data = SG_RANGE(bc1),
     });
     T(sg_query_image_state(img) == SG_RESOURCESTATE_VALID);
     #if TEST_HAS_TEXSTORAGE
@@ -789,6 +800,19 @@ UTEST(sokol_gfx_gl, shader_with_uniform_block_queries_locations) {
     // sokol must look up each glsl_name via glGetUniformLocation
     T(gl_mock_count_calls(GL_MOCK_FUNC_glGetUniformLocation) >= 1);
     sg_destroy_shader(shd);
+    teardown();
+}
+
+UTEST(sokol_gfx_gl, shader_texture_without_pair_rejected) {
+    setup();
+    sg_shader shd = sg_make_shader(&(sg_shader_desc){
+        .vertex_func.source = "vs",
+        .fragment_func.source = "fs",
+        .views[0].texture = { .stage = SG_SHADERSTAGE_FRAGMENT, .image_type = SG_IMAGETYPE_2D,
+            .sample_type = SG_IMAGESAMPLETYPE_FLOAT },
+    });
+    T(sg_query_shader_state(shd) == SG_RESOURCESTATE_FAILED);
+    T(logged(SG_LOGITEM_VALIDATE_SHADERDESC_TEXVIEW_NOT_REFERENCED_BY_TEXTURE_SAMPLER_PAIRS));
     teardown();
 }
 
@@ -904,7 +928,7 @@ UTEST(sokol_gfx_gl, view_texture_no_new_gl_object) {
     static uint32_t pixels[4 * 4];
     sg_image img = sg_make_image(&(sg_image_desc){
         .width = 4, .height = 4, .pixel_format = SG_PIXELFORMAT_RGBA8,
-        .data.mip_levels[0] = SG_RANGE(pixels),
+        .data = SG_RANGE(pixels),
     });
     const int before = gl_mock_live_objects_total();
     sg_view v = sg_make_view(&(sg_view_desc){ .texture.image = img });
@@ -1555,6 +1579,12 @@ UTEST(sokol_gfx_gl, buffer_usage_combinations) {
         { .usage = { .storage_buffer = true }, .with_data = true, .needs_compute = true, .gl_target = GL_SHADER_STORAGE_BUFFER, .gl_usage = GL_STATIC_DRAW, .num_slots = 1 },
         { .usage = { .storage_buffer = true, .write_transient = true }, .needs_compute = true, .gl_target = GL_SHADER_STORAGE_BUFFER, .gl_usage = GL_STREAM_DRAW, .num_slots = SG_NUM_INFLIGHT_FRAMES },
         { .usage = { .storage_buffer = true, .copy_dst = true }, .needs_compute = true, .gl_target = GL_SHADER_STORAGE_BUFFER, .gl_usage = GL_DYNAMIC_COPY, .num_slots = 1 },
+        // indirect-only buffers use their own bind point, other buffer types take precedence
+        { .usage = { .indirect_buffer = true }, .with_data = true, .needs_compute = true, .gl_target = GL_DRAW_INDIRECT_BUFFER, .gl_usage = GL_STATIC_DRAW, .num_slots = 1 },
+        { .usage = { .indirect_buffer = true, .write_transient = true }, .needs_compute = true, .gl_target = GL_DRAW_INDIRECT_BUFFER, .gl_usage = GL_STREAM_DRAW, .num_slots = SG_NUM_INFLIGHT_FRAMES },
+        { .usage = { .indirect_buffer = true, .copy_dst = true }, .needs_compute = true, .gl_target = GL_DRAW_INDIRECT_BUFFER, .gl_usage = GL_DYNAMIC_COPY, .num_slots = 1 },
+        { .usage = { .vertex_buffer = true, .indirect_buffer = true }, .with_data = true, .needs_compute = true, .gl_target = GL_ARRAY_BUFFER, .gl_usage = GL_STATIC_DRAW, .num_slots = 1 },
+        { .usage = { .storage_buffer = true, .indirect_buffer = true }, .needs_compute = true, .gl_target = GL_SHADER_STORAGE_BUFFER, .gl_usage = GL_STATIC_DRAW, .num_slots = 1 },
     };
     for (size_t ci = 0; ci < sizeof(cases) / sizeof(cases[0]); ci++) {
         const buffer_usage_case_t* c = &cases[ci];
@@ -1985,7 +2015,7 @@ UTEST(sokol_gfx_gl, image_write_unsealed_then_seal) {
         .usage.write_unsealed = true,
     });
     T(sg_query_image_state(img) == SG_RESOURCESTATE_UNSEALED);
-    // write_unsealed implies immutable, so a single texture
+    // write_unsealed uses a single texture
     T(gl_mock_live_objects(GL_MOCK_OBJ_TEXTURE) == 1);
     // the texture is allocated without data
     #if TEST_HAS_TEXSTORAGE
@@ -2541,6 +2571,9 @@ UTEST(sokol_gfx_gl, copy_buffer_to_image_tightly_sized_source) {
     setup();
     // 4x2 region with an 8 pixel row pitch: 32 (first row incl. padding) + 16 (last row)
     sg_buffer stage = sg_make_buffer(&(sg_buffer_desc){ .usage = { .staging_buffer = true, .write_transient = true, .copy_src = true }, .size = 32 + 16 });
+    // write_transient copy sources must be written in the current frame
+    const uint32_t data = 0;
+    sg_write_buffer_transient(&(sg_write_buffer_desc){ .src.data = SG_RANGE(data), .dst.buffer = stage, .size = sizeof(data) });
     sg_image img = sg_make_image(&(sg_image_desc){
         .width = 8, .height = 8,
         .pixel_format = SG_PIXELFORMAT_RGBA8,
@@ -2571,6 +2604,9 @@ UTEST(sokol_gfx_gl, copy_buffer_to_image_non_staging_source) {
     setup();
     // GL doesn't restrict the source buffer type, nor the row pitch alignment
     sg_buffer vbuf = sg_make_buffer(&(sg_buffer_desc){ .usage = { .vertex_buffer = true, .write_transient = true, .copy_src = true }, .size = 8 * 8 * 4 });
+    // write_transient copy sources must be written in the current frame
+    const uint32_t data = 0;
+    sg_write_buffer_transient(&(sg_write_buffer_desc){ .src.data = SG_RANGE(data), .dst.buffer = vbuf, .size = sizeof(data) });
     sg_image img = sg_make_image(&(sg_image_desc){
         .width = 8, .height = 8,
         .pixel_format = SG_PIXELFORMAT_RGBA8,
@@ -2600,7 +2636,7 @@ UTEST(sokol_gfx_gl, copy_buffer_to_image_non_staging_source) {
     });
     const int bind_idx = find_call_arg0(GL_MOCK_FUNC_glBindBuffer, 0, GL_PIXEL_UNPACK_BUFFER);
     TA(bind_idx >= 0);
-    T(gl_mock_call(bind_idx)->args[1].i == query_gl_buf(vbuf, 0));
+    T(gl_mock_call(bind_idx)->args[1].i == query_active_gl_buf(vbuf));
     sub = gl_mock_last_call(GL_MOCK_FUNC_glTexSubImage2D);
     TA(sub != 0);
     T(sub->args[8].p == (const void*)(uintptr_t)32);
@@ -2663,6 +2699,456 @@ UTEST(sokol_gfx_gl, copy_buffer_to_image_storage_buffer_issues_barrier) {
     teardown();
 }
 #endif
+
+//------------------------------------------------------------------------------
+//  sg_copy_image_to_image (GL 4.3: glCopyImageSubData, else glBlitFramebuffer)
+//------------------------------------------------------------------------------
+static sg_image make_copy_image(sg_image_type type, int w, int h, int num_slices, int num_mips, sg_pixel_format fmt, sg_image_usage usage) {
+    return sg_make_image(&(sg_image_desc){
+        .type = type, .width = w, .height = h, .num_slices = num_slices, .num_mipmaps = num_mips,
+        .pixel_format = fmt, .usage = usage,
+    });
+}
+#define COPY_SRC_USAGE ((sg_image_usage){ .copy_src = true, .copy_dst = true })
+#define COPY_DST_USAGE ((sg_image_usage){ .copy_dst = true })
+
+static GLuint query_active_gl_tex(sg_image img) {
+    const sg_gl_image_info info = sg_gl_query_image_info(img);
+    return info.tex[info.active_slot];
+}
+
+#if TEST_HAS_COPYIMAGE_RELAXED
+// checks a glCopyImageSubData call (src, dst: tex, target, level, x, y, z; size: w, h, d)
+static bool copy_image_call(const gl_mock_call_t* c, const int64_t expected[15]) {
+    if ((c == 0) || (c->num_args != 15)) {
+        return false;
+    }
+    for (int i = 0; i < 15; i++) {
+        if (c->args[i].i != expected[i]) {
+            return false;
+        }
+    }
+    return true;
+}
+#else
+// n-th (0-based) call of 'func', or 0
+static const gl_mock_call_t* nth_call(gl_mock_func_t func, int n) {
+    int i = -1;
+    for (int k = 0; k <= n; k++) {
+        i = gl_mock_find_call(func, i + 1);
+        if (i < 0) {
+            return 0;
+        }
+    }
+    return gl_mock_call(i);
+}
+
+static bool fb_tex2d_call(const gl_mock_call_t* c, GLenum fb_target, GLenum att, GLenum textarget, GLuint tex, GLint level) {
+    return c && (c->args[0].i == fb_target) && (c->args[1].i == att) && (c->args[2].i == textarget) && (c->args[3].i == tex) && (c->args[4].i == level);
+}
+
+static bool fb_layer_call(const gl_mock_call_t* c, GLenum fb_target, GLenum att, GLuint tex, GLint level, GLint layer) {
+    return c && (c->args[0].i == fb_target) && (c->args[1].i == att) && (c->args[2].i == tex) && (c->args[3].i == level) && (c->args[4].i == layer);
+}
+
+static bool blit_call(const gl_mock_call_t* c, int sx, int sy, int dx, int dy, int w, int h, GLbitfield mask) {
+    return c
+        && (c->args[0].i == sx) && (c->args[1].i == sy) && (c->args[2].i == sx + w) && (c->args[3].i == sy + h)
+        && (c->args[4].i == dx) && (c->args[5].i == dy) && (c->args[6].i == dx + w) && (c->args[7].i == dy + h)
+        && (c->args[8].i == mask) && (c->args[9].i == GL_NEAREST);
+}
+
+// checks the state around the blit loop and that the attachments are detached again
+static bool blit_frame_ok(GLenum att) {
+    const int i_scissor_off = find_call_arg0(GL_MOCK_FUNC_glDisable, 0, GL_SCISSOR_TEST);
+    const int i_read_fb = find_call_arg0(GL_MOCK_FUNC_glBindFramebuffer, 0, GL_READ_FRAMEBUFFER);
+    const int i_draw_fb = find_call_arg0(GL_MOCK_FUNC_glBindFramebuffer, 0, GL_DRAW_FRAMEBUFFER);
+    const int i_first_blit = gl_mock_find_call(GL_MOCK_FUNC_glBlitFramebuffer, 0);
+    const gl_mock_call_t* last_blit = gl_mock_last_call(GL_MOCK_FUNC_glBlitFramebuffer);
+    if ((i_scissor_off < 0) || (i_read_fb < 0) || (i_draw_fb < 0) || (i_first_blit < 0) || (last_blit == 0)) {
+        return false;
+    }
+    if ((i_scissor_off > i_first_blit) || (i_read_fb > i_first_blit) || (i_draw_fb > i_first_blit)) {
+        return false;
+    }
+    #if defined(SOKOL_GLCORE)
+        const int i_srgb_off = find_call_arg0(GL_MOCK_FUNC_glDisable, 0, GL_FRAMEBUFFER_SRGB);
+        if ((i_srgb_off < 0) || (i_srgb_off > i_first_blit)) {
+            return false;
+        }
+    #endif
+    // separate read and draw framebuffers
+    const GLuint read_fb = (GLuint)gl_mock_call(i_read_fb)->args[1].i;
+    const GLuint draw_fb = (GLuint)gl_mock_call(i_draw_fb)->args[1].i;
+    if ((read_fb == 0) || (draw_fb == 0) || (read_fb == draw_fb)) {
+        return false;
+    }
+    // the last two glFramebufferTexture2D calls detach
+    const int n = gl_mock_count_calls(GL_MOCK_FUNC_glFramebufferTexture2D);
+    if (n < 2) {
+        return false;
+    }
+    if (!fb_tex2d_call(nth_call(GL_MOCK_FUNC_glFramebufferTexture2D, n - 2), GL_READ_FRAMEBUFFER, att, GL_TEXTURE_2D, 0, 0)) {
+        return false;
+    }
+    if (!fb_tex2d_call(nth_call(GL_MOCK_FUNC_glFramebufferTexture2D, n - 1), GL_DRAW_FRAMEBUFFER, att, GL_TEXTURE_2D, 0, 0)) {
+        return false;
+    }
+    gl_mock_framebuffer_info_t fbi;
+    if (!gl_mock_framebuffer_info(read_fb, &fbi) || (fbi.num_attachments != 0)) {
+        return false;
+    }
+    if (!gl_mock_framebuffer_info(draw_fb, &fbi) || (fbi.num_attachments != 0)) {
+        return false;
+    }
+    // scissor test is enabled again after the last blit
+    const int i_scissor_on = find_call_arg0(GL_MOCK_FUNC_glEnable, i_first_blit, GL_SCISSOR_TEST);
+    return (i_scissor_on > i_first_blit) && gl_mock_is_enabled(GL_SCISSOR_TEST);
+}
+#endif
+
+UTEST(sokol_gfx_gl, copy_image_to_image_features) {
+    setup();
+    T(sg_query_features().copy_image_to_image_relaxed_pixel_format == (TEST_HAS_COPYIMAGE_RELAXED != 0));
+    teardown();
+}
+
+UTEST(sokol_gfx_gl, copy_image_to_image_2d_subrect) {
+    setup();
+    sg_image src = make_copy_image(SG_IMAGETYPE_2D, 16, 16, 1, 1, SG_PIXELFORMAT_RGBA8, COPY_SRC_USAGE);
+    sg_image dst = make_copy_image(SG_IMAGETYPE_2D, 32, 32, 1, 1, SG_PIXELFORMAT_RGBA8, COPY_DST_USAGE);
+    const GLuint src_tex = query_active_gl_tex(src);
+    const GLuint dst_tex = query_active_gl_tex(dst);
+    TA(src_tex && dst_tex);
+    gl_mock_clear_calls();
+    sg_copy_image_to_image(&(sg_copy_image_to_image_desc){
+        .src = { .image = src, .x = 2, .y = 3 },
+        .dst = { .image = dst, .x = 10, .y = 20 },
+        .size = { .width = 8, .height = 4 },
+    });
+    T(no_errors());
+    #if TEST_HAS_COPYIMAGE_RELAXED
+        T(gl_mock_count_calls(GL_MOCK_FUNC_glCopyImageSubData) == 1);
+        T(gl_mock_count_calls(GL_MOCK_FUNC_glBlitFramebuffer) == 0);
+        T(gl_mock_count_calls(GL_MOCK_FUNC_glBindFramebuffer) == 0);
+        T(copy_image_call(gl_mock_last_call(GL_MOCK_FUNC_glCopyImageSubData), (int64_t[15]){
+            src_tex, GL_TEXTURE_2D, 0, 2, 3, 0,
+            dst_tex, GL_TEXTURE_2D, 0, 10, 20, 0,
+            8, 4, 1 }));
+        gl_mock_texture_info_t ti;
+        TA(gl_mock_texture_info(src_tex, &ti));
+        T((ti.num_copy_read == 1) && (ti.num_copy_write == 0));
+        TA(gl_mock_texture_info(dst_tex, &ti));
+        T((ti.num_copy_read == 0) && (ti.num_copy_write == 1));
+    #else
+        T(gl_mock_count_calls(GL_MOCK_FUNC_glCopyImageSubData) == 0);
+        T(gl_mock_count_calls(GL_MOCK_FUNC_glBlitFramebuffer) == 1);
+        T(gl_mock_count_calls(GL_MOCK_FUNC_glFramebufferTexture2D) == 4);
+        T(fb_tex2d_call(nth_call(GL_MOCK_FUNC_glFramebufferTexture2D, 0), GL_READ_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, src_tex, 0));
+        T(fb_tex2d_call(nth_call(GL_MOCK_FUNC_glFramebufferTexture2D, 1), GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, dst_tex, 0));
+        T(blit_call(gl_mock_last_call(GL_MOCK_FUNC_glBlitFramebuffer), 2, 3, 10, 20, 8, 4, GL_COLOR_BUFFER_BIT));
+        T(blit_frame_ok(GL_COLOR_ATTACHMENT0));
+    #endif
+    // a following pass binds its own framebuffer again
+    sg_begin_pass(&(sg_pass){ .swapchain = { .width = 32, .height = 32, .sample_count = 1, .color_format = SG_PIXELFORMAT_RGBA8, .depth_format = SG_PIXELFORMAT_DEPTH_STENCIL } });
+    T(gl_mock_bindings()->draw_framebuffer == 0);
+    sg_end_pass();
+    sg_commit();
+    T(no_errors());
+    sg_destroy_image(src);
+    sg_destroy_image(dst);
+    teardown();
+}
+
+UTEST(sokol_gfx_gl, copy_image_to_image_array_mip_slices) {
+    setup();
+    sg_image src = make_copy_image(SG_IMAGETYPE_ARRAY, 8, 8, 4, 2, SG_PIXELFORMAT_RGBA8, COPY_SRC_USAGE);
+    sg_image dst = make_copy_image(SG_IMAGETYPE_ARRAY, 4, 4, 3, 1, SG_PIXELFORMAT_RGBA8, COPY_DST_USAGE);
+    const GLuint src_tex = query_active_gl_tex(src);
+    const GLuint dst_tex = query_active_gl_tex(dst);
+    gl_mock_clear_calls();
+    // src mip 1 (4x4) slices 1..2 => dst mip 0 slices 1..2
+    sg_copy_image_to_image(&(sg_copy_image_to_image_desc){
+        .src = { .image = src, .mip_level = 1, .slice = 1 },
+        .dst = { .image = dst, .slice = 1 },
+        .size = { .num_slices = 2 },
+    });
+    T(no_errors());
+    #if TEST_HAS_COPYIMAGE_RELAXED
+        // one call for all slices
+        T(gl_mock_count_calls(GL_MOCK_FUNC_glCopyImageSubData) == 1);
+        T(copy_image_call(gl_mock_last_call(GL_MOCK_FUNC_glCopyImageSubData), (int64_t[15]){
+            src_tex, GL_TEXTURE_2D_ARRAY, 1, 0, 0, 1,
+            dst_tex, GL_TEXTURE_2D_ARRAY, 0, 0, 0, 1,
+            4, 4, 2 }));
+    #else
+        // one blit per slice, array layers are attached with glFramebufferTextureLayer
+        T(gl_mock_count_calls(GL_MOCK_FUNC_glBlitFramebuffer) == 2);
+        T(gl_mock_count_calls(GL_MOCK_FUNC_glFramebufferTextureLayer) == 4);
+        for (int i = 0; i < 2; i++) {
+            T(fb_layer_call(nth_call(GL_MOCK_FUNC_glFramebufferTextureLayer, 2 * i + 0), GL_READ_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, src_tex, 1, 1 + i));
+            T(fb_layer_call(nth_call(GL_MOCK_FUNC_glFramebufferTextureLayer, 2 * i + 1), GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, dst_tex, 0, 1 + i));
+            T(blit_call(nth_call(GL_MOCK_FUNC_glBlitFramebuffer, i), 0, 0, 0, 0, 4, 4, GL_COLOR_BUFFER_BIT));
+        }
+        // attach/blit order: attach src, attach dst, blit
+        const int i_attach = gl_mock_find_call(GL_MOCK_FUNC_glFramebufferTextureLayer, 0);
+        const int i_blit = gl_mock_find_call(GL_MOCK_FUNC_glBlitFramebuffer, 0);
+        T(gl_mock_find_call(GL_MOCK_FUNC_glFramebufferTextureLayer, i_attach + 1) < i_blit);
+        T(gl_mock_find_call(GL_MOCK_FUNC_glFramebufferTextureLayer, i_blit) > i_blit);
+        T(blit_frame_ok(GL_COLOR_ATTACHMENT0));
+    #endif
+    sg_destroy_image(src);
+    sg_destroy_image(dst);
+    teardown();
+}
+
+UTEST(sokol_gfx_gl, copy_image_to_image_cube_face_to_2d) {
+    setup();
+    sg_image src = make_copy_image(SG_IMAGETYPE_CUBE, 8, 8, 6, 1, SG_PIXELFORMAT_RGBA8, COPY_SRC_USAGE);
+    sg_image dst = make_copy_image(SG_IMAGETYPE_2D, 8, 8, 1, 1, SG_PIXELFORMAT_RGBA8, COPY_DST_USAGE);
+    const GLuint src_tex = query_active_gl_tex(src);
+    const GLuint dst_tex = query_active_gl_tex(dst);
+    gl_mock_clear_calls();
+    sg_copy_image_to_image(&(sg_copy_image_to_image_desc){
+        .src = { .image = src, .slice = 3 },
+        .dst.image = dst,
+        .size.num_slices = 1,
+    });
+    T(no_errors());
+    #if TEST_HAS_COPYIMAGE_RELAXED
+        // cube faces are addressed as z
+        T(copy_image_call(gl_mock_last_call(GL_MOCK_FUNC_glCopyImageSubData), (int64_t[15]){
+            src_tex, GL_TEXTURE_CUBE_MAP, 0, 0, 0, 3,
+            dst_tex, GL_TEXTURE_2D, 0, 0, 0, 0,
+            8, 8, 1 }));
+    #else
+        // cube faces are attached with the face target
+        T(gl_mock_count_calls(GL_MOCK_FUNC_glBlitFramebuffer) == 1);
+        T(fb_tex2d_call(nth_call(GL_MOCK_FUNC_glFramebufferTexture2D, 0), GL_READ_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_CUBE_MAP_POSITIVE_X + 3, src_tex, 0));
+        T(fb_tex2d_call(nth_call(GL_MOCK_FUNC_glFramebufferTexture2D, 1), GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, dst_tex, 0));
+        T(blit_call(gl_mock_last_call(GL_MOCK_FUNC_glBlitFramebuffer), 0, 0, 0, 0, 8, 8, GL_COLOR_BUFFER_BIT));
+        T(blit_frame_ok(GL_COLOR_ATTACHMENT0));
+    #endif
+    sg_destroy_image(src);
+    sg_destroy_image(dst);
+    teardown();
+}
+
+UTEST(sokol_gfx_gl, copy_image_to_image_3d) {
+    setup();
+    sg_image src = make_copy_image(SG_IMAGETYPE_3D, 8, 8, 8, 2, SG_PIXELFORMAT_RGBA8, COPY_SRC_USAGE);
+    sg_image dst = make_copy_image(SG_IMAGETYPE_3D, 8, 8, 4, 1, SG_PIXELFORMAT_RGBA8, COPY_DST_USAGE);
+    const GLuint src_tex = query_active_gl_tex(src);
+    const GLuint dst_tex = query_active_gl_tex(dst);
+    gl_mock_clear_calls();
+    // src mip 1 is 4x4x4
+    sg_copy_image_to_image(&(sg_copy_image_to_image_desc){
+        .src = { .image = src, .mip_level = 1, .x = 1, .slice = 1 },
+        .dst = { .image = dst, .x = 2, .y = 3, .slice = 2 },
+        .size = { .width = 3, .height = 4, .num_slices = 2 },
+    });
+    T(no_errors());
+    #if TEST_HAS_COPYIMAGE_RELAXED
+        T(gl_mock_count_calls(GL_MOCK_FUNC_glCopyImageSubData) == 1);
+        T(copy_image_call(gl_mock_last_call(GL_MOCK_FUNC_glCopyImageSubData), (int64_t[15]){
+            src_tex, GL_TEXTURE_3D, 1, 1, 0, 1,
+            dst_tex, GL_TEXTURE_3D, 0, 2, 3, 2,
+            3, 4, 2 }));
+    #else
+        // one blit per depth slice
+        T(gl_mock_count_calls(GL_MOCK_FUNC_glBlitFramebuffer) == 2);
+        for (int i = 0; i < 2; i++) {
+            T(fb_layer_call(nth_call(GL_MOCK_FUNC_glFramebufferTextureLayer, 2 * i + 0), GL_READ_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, src_tex, 1, 1 + i));
+            T(fb_layer_call(nth_call(GL_MOCK_FUNC_glFramebufferTextureLayer, 2 * i + 1), GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, dst_tex, 0, 2 + i));
+            T(blit_call(nth_call(GL_MOCK_FUNC_glBlitFramebuffer, i), 1, 0, 2, 3, 3, 4, GL_COLOR_BUFFER_BIT));
+        }
+        T(blit_frame_ok(GL_COLOR_ATTACHMENT0));
+    #endif
+    sg_destroy_image(src);
+    sg_destroy_image(dst);
+    teardown();
+}
+
+UTEST(sokol_gfx_gl, copy_image_to_image_depth_and_depth_stencil) {
+    setup();
+    const sg_pixel_format fmts[2] = { SG_PIXELFORMAT_DEPTH, SG_PIXELFORMAT_DEPTH_STENCIL };
+    for (int i = 0; i < 2; i++) {
+        sg_image src = make_copy_image(SG_IMAGETYPE_2D, 16, 16, 1, 1, fmts[i], (sg_image_usage){ .depth_stencil_attachment = true, .copy_src = true });
+        sg_image dst = make_copy_image(SG_IMAGETYPE_2D, 16, 16, 1, 1, fmts[i], COPY_DST_USAGE);
+        T(sg_query_image_state(src) == SG_RESOURCESTATE_VALID);
+        T(sg_query_image_state(dst) == SG_RESOURCESTATE_VALID);
+        const GLuint src_tex = query_active_gl_tex(src);
+        const GLuint dst_tex = query_active_gl_tex(dst);
+        TA(src_tex && dst_tex);
+        gl_mock_clear_calls();
+        sg_copy_image_to_image(&(sg_copy_image_to_image_desc){ .src.image = src, .dst.image = dst });
+        T(no_errors());
+        #if TEST_HAS_COPYIMAGE_RELAXED
+            T(copy_image_call(gl_mock_last_call(GL_MOCK_FUNC_glCopyImageSubData), (int64_t[15]){
+                src_tex, GL_TEXTURE_2D, 0, 0, 0, 0,
+                dst_tex, GL_TEXTURE_2D, 0, 0, 0, 0,
+                16, 16, 1 }));
+        #else
+            const GLenum att = (i == 0) ? GL_DEPTH_ATTACHMENT : GL_DEPTH_STENCIL_ATTACHMENT;
+            const GLbitfield mask = (i == 0) ? GL_DEPTH_BUFFER_BIT : (GL_DEPTH_BUFFER_BIT | GL_STENCIL_BUFFER_BIT);
+            T(fb_tex2d_call(nth_call(GL_MOCK_FUNC_glFramebufferTexture2D, 0), GL_READ_FRAMEBUFFER, att, GL_TEXTURE_2D, src_tex, 0));
+            T(fb_tex2d_call(nth_call(GL_MOCK_FUNC_glFramebufferTexture2D, 1), GL_DRAW_FRAMEBUFFER, att, GL_TEXTURE_2D, dst_tex, 0));
+            T(blit_call(gl_mock_last_call(GL_MOCK_FUNC_glBlitFramebuffer), 0, 0, 0, 0, 16, 16, mask));
+            T(blit_frame_ok(att));
+        #endif
+        // partial depth copies are rejected
+        gl_mock_clear_calls();
+        sg_copy_image_to_image(&(sg_copy_image_to_image_desc){ .src.image = src, .dst.image = dst, .size = { .width = 8, .height = 8 } });
+        T(logged(SG_LOGITEM_VALIDATE_COPYIMAGETOIMAGE_WHOLE_MIPLEVEL));
+        T(gl_mock_count_calls(GL_MOCK_FUNC_glCopyImageSubData) == 0);
+        T(gl_mock_count_calls(GL_MOCK_FUNC_glBlitFramebuffer) == 0);
+        reset_log();
+        sg_destroy_image(src);
+        sg_destroy_image(dst);
+    }
+    teardown();
+}
+
+// without glCopyImageSubData only renderable formats can be copied
+UTEST(sokol_gfx_gl, copy_image_to_image_non_renderable_format) {
+    setup();
+    TA(sg_query_pixelformat(SG_PIXELFORMAT_BC1_RGBA).sample);
+    T(!sg_query_pixelformat(SG_PIXELFORMAT_BC1_RGBA).render);
+    sg_image src = make_copy_image(SG_IMAGETYPE_2D, 16, 16, 1, 1, SG_PIXELFORMAT_BC1_RGBA, COPY_SRC_USAGE);
+    sg_image dst = make_copy_image(SG_IMAGETYPE_2D, 16, 16, 1, 1, SG_PIXELFORMAT_BC1_RGBA, COPY_DST_USAGE);
+    T(sg_query_image_state(src) == SG_RESOURCESTATE_VALID);
+    T(sg_query_image_state(dst) == SG_RESOURCESTATE_VALID);
+    gl_mock_clear_calls();
+    sg_copy_image_to_image(&(sg_copy_image_to_image_desc){
+        .src = { .image = src, .x = 4, .y = 8 },
+        .dst = { .image = dst, .x = 8, .y = 4 },
+        .size = { .width = 8, .height = 4 },
+    });
+    #if TEST_HAS_COPYIMAGE_RELAXED
+        T(no_errors());
+        T(copy_image_call(gl_mock_last_call(GL_MOCK_FUNC_glCopyImageSubData), (int64_t[15]){
+            query_active_gl_tex(src), GL_TEXTURE_2D, 0, 4, 8, 0,
+            query_active_gl_tex(dst), GL_TEXTURE_2D, 0, 8, 4, 0,
+            8, 4, 1 }));
+    #else
+        T(logged(SG_LOGITEM_VALIDATE_COPYIMAGETOIMAGE_RENDERABLE));
+        T(logged(SG_LOGITEM_VALIDATION_FAILED));
+        T(gl_mock_count_calls(GL_MOCK_FUNC_glBlitFramebuffer) == 0);
+        T(gl_mock_count_calls(GL_MOCK_FUNC_glBindFramebuffer) == 0);
+    #endif
+    T(gl_mock_count_calls(GL_MOCK_FUNC_glCopyImageSubData) == (TEST_HAS_COPYIMAGE_RELAXED ? 1 : 0));
+    sg_destroy_image(src);
+    sg_destroy_image(dst);
+    teardown();
+}
+
+// write_transient images have multiple textures, the copy must read the active one
+UTEST(sokol_gfx_gl, copy_image_to_image_uses_active_slot) {
+    setup();
+    sg_image src = make_copy_image(SG_IMAGETYPE_2D, 8, 8, 1, 1, SG_PIXELFORMAT_RGBA8, (sg_image_usage){ .write_transient = true, .copy_src = true });
+    sg_image dst = make_copy_image(SG_IMAGETYPE_2D, 8, 8, 1, 1, SG_PIXELFORMAT_RGBA8, COPY_DST_USAGE);
+    T(sg_query_image_state(src) == SG_RESOURCESTATE_VALID);
+    const GLuint tex0 = query_active_gl_tex(src);
+    sg_write_image_transient(&(sg_write_image_desc){
+        .src.data = { .ptr = test_pattern, .size = 8 * 8 * 4 },
+        .dst.image = src,
+    });
+    const GLuint tex1 = query_active_gl_tex(src);
+    T(tex0 != tex1);
+    gl_mock_clear_calls();
+    sg_copy_image_to_image(&(sg_copy_image_to_image_desc){ .src.image = src, .dst.image = dst });
+    T(no_errors());
+    #if TEST_HAS_COPYIMAGE_RELAXED
+        const gl_mock_call_t* c = gl_mock_last_call(GL_MOCK_FUNC_glCopyImageSubData);
+        TA(c != 0);
+        T(c->args[0].i == tex1);
+    #else
+        T(fb_tex2d_call(nth_call(GL_MOCK_FUNC_glFramebufferTexture2D, 0), GL_READ_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, tex1, 0));
+    #endif
+    // a write after the copy in the same frame is rejected
+    sg_write_image_transient(&(sg_write_image_desc){
+        .src.data = { .ptr = test_pattern, .size = 8 * 8 * 4 },
+        .dst.image = src,
+    });
+    T(logged(SG_LOGITEM_VALIDATE_WRITEIMAGETRANSIENT_WRITE_BEFORE_COPY));
+    sg_destroy_image(src);
+    sg_destroy_image(dst);
+    teardown();
+}
+
+#if TEST_HAS_COMPUTE
+UTEST(sokol_gfx_gl, copy_image_to_image_storage_image_issues_barrier) {
+    setup();
+    sg_image src = make_copy_image(SG_IMAGETYPE_2D, 8, 8, 1, 1, SG_PIXELFORMAT_RGBA8, (sg_image_usage){ .storage_image = true, .copy_src = true });
+    sg_image dst = make_copy_image(SG_IMAGETYPE_2D, 8, 8, 1, 1, SG_PIXELFORMAT_RGBA8, COPY_DST_USAGE);
+    T(sg_query_image_state(src) == SG_RESOURCESTATE_VALID);
+    gl_mock_clear_calls();
+    sg_copy_image_to_image(&(sg_copy_image_to_image_desc){ .src.image = src, .dst.image = dst });
+    T(no_errors());
+    // shader-written image data must be visible to the copy
+    TA(gl_mock_count_calls(GL_MOCK_FUNC_glMemoryBarrier) == 1);
+    const GLbitfield bits = (GLbitfield)gl_mock_last_call(GL_MOCK_FUNC_glMemoryBarrier)->args[0].i;
+    T((bits & GL_TEXTURE_UPDATE_BARRIER_BIT) != 0);
+    T((bits & GL_FRAMEBUFFER_BARRIER_BIT) != 0);
+    const int i_barrier = gl_mock_find_call(GL_MOCK_FUNC_glMemoryBarrier, 0);
+    #if TEST_HAS_COPYIMAGE_RELAXED
+        T(i_barrier < gl_mock_find_call(GL_MOCK_FUNC_glCopyImageSubData, 0));
+    #else
+        T(i_barrier < gl_mock_find_call(GL_MOCK_FUNC_glBlitFramebuffer, 0));
+    #endif
+    // no barrier without storage images
+    sg_image src2 = make_copy_image(SG_IMAGETYPE_2D, 8, 8, 1, 1, SG_PIXELFORMAT_RGBA8, COPY_SRC_USAGE);
+    gl_mock_clear_calls();
+    sg_copy_image_to_image(&(sg_copy_image_to_image_desc){ .src.image = src2, .dst.image = dst });
+    T(gl_mock_count_calls(GL_MOCK_FUNC_glMemoryBarrier) == 0);
+    sg_destroy_image(src);
+    sg_destroy_image(src2);
+    sg_destroy_image(dst);
+    T(no_errors());
+    teardown();
+}
+#endif
+
+UTEST(sokol_gfx_gl, copy_image_to_image_validation_skips_backend) {
+    setup();
+    sg_image src = make_copy_image(SG_IMAGETYPE_2D, 16, 16, 1, 1, SG_PIXELFORMAT_RGBA8, COPY_SRC_USAGE);
+    sg_image dst = make_copy_image(SG_IMAGETYPE_2D, 16, 16, 1, 1, SG_PIXELFORMAT_RGBA8, COPY_DST_USAGE);
+    sg_image dst_fmt = make_copy_image(SG_IMAGETYPE_2D, 16, 16, 1, 1, SG_PIXELFORMAT_R8, COPY_DST_USAGE);
+    sg_image msaa = sg_make_image(&(sg_image_desc){
+        .width = 16, .height = 16, .sample_count = 4, .pixel_format = SG_PIXELFORMAT_RGBA8,
+        .usage = { .color_attachment = true, .copy_src = true },
+    });
+    // MSAA images cannot have copy_src usage
+    T(sg_query_image_state(msaa) == SG_RESOURCESTATE_FAILED);
+    T(logged(SG_LOGITEM_VALIDATE_IMAGEDESC_ATTACHMENT_MSAA_VS_COPY));
+    reset_log();
+    gl_mock_clear_calls();
+    // src has no copy_src usage
+    sg_copy_image_to_image(&(sg_copy_image_to_image_desc){ .src.image = dst, .dst.image = src });
+    T(logged(SG_LOGITEM_VALIDATE_COPYIMAGETOIMAGE_COPY_SRC));
+    reset_log();
+    sg_copy_image_to_image(&(sg_copy_image_to_image_desc){ .src.image = src, .dst.image = dst_fmt });
+    T(logged(SG_LOGITEM_VALIDATE_COPYIMAGETOIMAGE_SRC_VS_DST_FORMAT));
+    reset_log();
+    sg_copy_image_to_image(&(sg_copy_image_to_image_desc){ .src.image = msaa, .dst.image = dst });
+    T(logged(SG_LOGITEM_COPY_IMAGE_TO_IMAGE_SRC_VALID));
+    reset_log();
+    sg_copy_image_to_image(&(sg_copy_image_to_image_desc){ .src = { .image = src, .x = 8 }, .dst.image = dst, .size.width = 16 });
+    T(logged(SG_LOGITEM_VALIDATE_COPYIMAGETOIMAGE_SRC_WIDTH_OVERFLOW));
+    reset_log();
+    sg_begin_pass(&(sg_pass){ .swapchain = { .width = 32, .height = 32, .sample_count = 1, .color_format = SG_PIXELFORMAT_RGBA8, .depth_format = SG_PIXELFORMAT_DEPTH_STENCIL } });
+    sg_copy_image_to_image(&(sg_copy_image_to_image_desc){ .src.image = src, .dst.image = dst });
+    T(logged(SG_LOGITEM_VALIDATE_COPYIMAGETOIMAGE_INSIDE_PASS));
+    sg_end_pass();
+    sg_commit();
+    T(gl_mock_count_calls(GL_MOCK_FUNC_glCopyImageSubData) == 0);
+    T(gl_mock_count_calls(GL_MOCK_FUNC_glBlitFramebuffer) == 0);
+    sg_destroy_image(src);
+    sg_destroy_image(dst);
+    sg_destroy_image(dst_fmt);
+    sg_destroy_image(msaa);
+    teardown();
+}
 
 //------------------------------------------------------------------------------
 //  compute memory barriers (GL 4.3 / GLES 3.1+)
@@ -3691,7 +4177,7 @@ UTEST(sokol_gfx_gl, image_all_pixel_formats) {
         // 2D with initial data
         sg_image img = sg_make_image(&(sg_image_desc){
             .width = 4, .height = 4, .pixel_format = fmt,
-            .data.mip_levels[0] = { .ptr = data, .size = (size_t)pitch },
+            .data = { .ptr = data, .size = (size_t)pitch },
         });
         T(sg_query_image_state(img) == SG_RESOURCESTATE_VALID);
         gl_mock_texture_info_t ti;
@@ -3707,7 +4193,7 @@ UTEST(sokol_gfx_gl, image_all_pixel_formats) {
         gl_mock_clear_calls();
         img = sg_make_image(&(sg_image_desc){
             .type = SG_IMAGETYPE_ARRAY, .width = 4, .height = 4, .num_slices = 2, .pixel_format = fmt,
-            .data.mip_levels[0] = { .ptr = data, .size = (size_t)(pitch * 2) },
+            .data = { .ptr = data, .size = (size_t)(pitch * 2) },
         });
         T(sg_query_image_state(img) == SG_RESOURCESTATE_VALID);
         if (info.compressed) {
@@ -3800,6 +4286,499 @@ UTEST(sokol_gfx_gl, shader_glsl_binding_out_of_range) {
     T(gl_mock_live_objects(GL_MOCK_OBJ_PROGRAM) == 0);
     sg_destroy_shader(s0);
     sg_destroy_shader(s1);
+    teardown();
+}
+#endif
+
+//------------------------------------------------------------------------------
+//  draw / dispatch indirect
+//------------------------------------------------------------------------------
+#if TEST_HAS_COMPUTE
+// index of the n-th call to 'func', or -1
+static int find_nth_call(gl_mock_func_t func, int n) {
+    int i = 0;
+    while ((i = gl_mock_find_call(func, i)) >= 0) {
+        if (n == 0) {
+            return i;
+        }
+        n--;
+        i++;
+    }
+    return -1;
+}
+
+static int count_bind_buffer(GLenum target) {
+    int n = 0;
+    for (int i = 0; i < gl_mock_num_calls(); i++) {
+        const gl_mock_call_t* c = gl_mock_call(i);
+        if ((c->func == GL_MOCK_FUNC_glBindBuffer) && (c->args[0].i == target)) {
+            n++;
+        }
+    }
+    return n;
+}
+
+static int count_direct_draws(void) {
+    return gl_mock_count_calls(GL_MOCK_FUNC_glDrawArrays)
+        + gl_mock_count_calls(GL_MOCK_FUNC_glDrawArraysInstanced)
+        + gl_mock_count_calls(GL_MOCK_FUNC_glDrawArraysInstancedBaseInstance)
+        + gl_mock_count_calls(GL_MOCK_FUNC_glDrawElements)
+        + gl_mock_count_calls(GL_MOCK_FUNC_glDrawElementsInstanced)
+        + gl_mock_count_calls(GL_MOCK_FUNC_glDrawElementsBaseVertex)
+        + gl_mock_count_calls(GL_MOCK_FUNC_glDrawElementsInstancedBaseVertex)
+        + gl_mock_count_calls(GL_MOCK_FUNC_glDrawElementsInstancedBaseVertexBaseInstance);
+}
+
+// the indirect calls record the bound indirect buffer as extra last argument
+static bool draw_arrays_indirect_call(int index, GLenum mode, int64_t offset, GLuint buf) {
+    const gl_mock_call_t* c = (index >= 0) ? gl_mock_call(index) : 0;
+    return c && (c->func == GL_MOCK_FUNC_glDrawArraysIndirect)
+        && (c->args[0].i == mode) && (c->args[1].i == offset) && (c->args[2].i == buf);
+}
+
+static bool draw_elements_indirect_call(int index, GLenum mode, GLenum type, int64_t offset, GLuint buf) {
+    const gl_mock_call_t* c = (index >= 0) ? gl_mock_call(index) : 0;
+    return c && (c->func == GL_MOCK_FUNC_glDrawElementsIndirect)
+        && (c->args[0].i == mode) && (c->args[1].i == type) && (c->args[2].i == offset) && (c->args[3].i == buf);
+}
+
+static bool dispatch_indirect_call(int index, int64_t offset, GLuint buf) {
+    const gl_mock_call_t* c = (index >= 0) ? gl_mock_call(index) : 0;
+    return c && (c->func == GL_MOCK_FUNC_glDispatchComputeIndirect)
+        && (c->args[0].i == offset) && (c->args[1].i == buf);
+}
+
+static sg_pipeline make_draw_pipeline(sg_primitive_type prim_type, sg_index_type index_type) {
+    return sg_make_pipeline(&(sg_pipeline_desc){
+        .shader = make_test_shader(),
+        .layout.attrs[0].format = SG_VERTEXFORMAT_FLOAT3,
+        .primitive_type = prim_type,
+        .index_type = index_type,
+    });
+}
+
+typedef enum {
+    CS_NO_SBUF,
+    CS_READONLY_SBUF,
+    CS_READWRITE_SBUF,
+} cs_sbuf_mode_t;
+
+// compute pipeline, optionally with a storage buffer in view slot 0
+static sg_pipeline make_compute_pipeline(cs_sbuf_mode_t mode) {
+    sg_shader shd;
+    if (mode == CS_NO_SBUF) {
+        shd = sg_make_shader(&(sg_shader_desc){ .compute_func.source = "cs" });
+    } else {
+        shd = sg_make_shader(&(sg_shader_desc){
+            .compute_func.source = "cs",
+            .views[0].storage_buffer = { .stage = SG_SHADERSTAGE_COMPUTE, .readonly = (mode == CS_READONLY_SBUF) },
+        });
+    }
+    return sg_make_pipeline(&(sg_pipeline_desc){ .shader = shd, .compute = true });
+}
+
+static sg_buffer make_vertex_buffer(void) {
+    static const float verts[9] = {0};
+    return sg_make_buffer(&(sg_buffer_desc){ .data = SG_RANGE(verts) });
+}
+
+UTEST(sokol_gfx_gl, indirect_buffer_create_restores_previous_binding) {
+    setup();
+    static const uint32_t data[4] = { 3, 1, 0, 0 };
+    sg_buffer a = sg_make_buffer(&(sg_buffer_desc){ .usage.indirect_buffer = true, .data = SG_RANGE(data) });
+    const GLuint gl_a = query_gl_buf(a, 0);
+    // after the first create, the new buffer stays bound in the cache
+    T(gl_mock_bindings()->draw_indirect_buffer == gl_a);
+    gl_mock_clear_calls();
+    sg_buffer b = sg_make_buffer(&(sg_buffer_desc){ .usage.indirect_buffer = true, .data = SG_RANGE(data) });
+    const GLuint gl_b = query_gl_buf(b, 0);
+    // the second create binds b, uploads, then restores a
+    TA(count_bind_buffer(GL_DRAW_INDIRECT_BUFFER) == 2);
+    T(gl_mock_call(find_call_arg0(GL_MOCK_FUNC_glBindBuffer, 0, GL_DRAW_INDIRECT_BUFFER))->args[1].i == gl_b);
+    T(gl_mock_last_call(GL_MOCK_FUNC_glBindBuffer)->args[1].i == gl_a);
+    T(gl_mock_bindings()->draw_indirect_buffer == gl_a);
+    // the other bind points are not touched
+    T(gl_mock_bindings()->array_buffer == 0);
+    T(gl_mock_bindings()->dispatch_indirect_buffer == 0);
+    // after a frame boundary there's nothing to restore
+    sg_commit();
+    T(gl_mock_bindings()->draw_indirect_buffer == 0);
+    gl_mock_clear_calls();
+    sg_buffer c = sg_make_buffer(&(sg_buffer_desc){ .usage.indirect_buffer = true, .data = SG_RANGE(data) });
+    T(count_bind_buffer(GL_DRAW_INDIRECT_BUFFER) == 1);
+    T(gl_mock_bindings()->draw_indirect_buffer == query_gl_buf(c, 0));
+    sg_destroy_buffer(a);
+    sg_destroy_buffer(b);
+    sg_destroy_buffer(c);
+    T(no_errors());
+    teardown();
+}
+
+UTEST(sokol_gfx_gl, draw_indirect_non_indexed) {
+    setup();
+    sg_pipeline pip = make_draw_pipeline(SG_PRIMITIVETYPE_LINES, SG_INDEXTYPE_NONE);
+    sg_buffer vbuf = make_vertex_buffer();
+    const sg_draw_indirect_args args[2] = { { 3, 1, 0, 0 }, { 6, 2, 3, 1 } };
+    sg_buffer abuf = sg_make_buffer(&(sg_buffer_desc){ .usage.indirect_buffer = true, .data = SG_RANGE(args) });
+    const GLuint gl_abuf = query_gl_buf(abuf, 0);
+    // drop the bindings from resource creation
+    sg_commit();
+    sg_begin_pass(&(sg_pass){ .swapchain = test_swapchain });
+    sg_apply_pipeline(pip);
+    sg_apply_bindings(&(sg_bindings){ .vertex_buffers[0] = vbuf });
+    gl_mock_clear_calls();
+    sg_draw_indirect(abuf, 0);
+    sg_draw_indirect(abuf, (int)sizeof(sg_draw_indirect_args));
+    T(gl_mock_count_calls(GL_MOCK_FUNC_glDrawArraysIndirect) == 2);
+    T(draw_arrays_indirect_call(find_nth_call(GL_MOCK_FUNC_glDrawArraysIndirect, 0), GL_LINES, 0, gl_abuf));
+    T(draw_arrays_indirect_call(find_nth_call(GL_MOCK_FUNC_glDrawArraysIndirect, 1), GL_LINES, 16, gl_abuf));
+    T(gl_mock_count_calls(GL_MOCK_FUNC_glDrawElementsIndirect) == 0);
+    T(count_direct_draws() == 0);
+    // the indirect buffer is bound once, the 2nd draw hits the state cache
+    T(count_bind_buffer(GL_DRAW_INDIRECT_BUFFER) == 1);
+    T(find_call_arg0(GL_MOCK_FUNC_glBindBuffer, 0, GL_DRAW_INDIRECT_BUFFER) < find_nth_call(GL_MOCK_FUNC_glDrawArraysIndirect, 0));
+    // CPU-written args need no memory barrier
+    T(gl_mock_count_calls(GL_MOCK_FUNC_glMemoryBarrier) == 0);
+    sg_end_pass();
+    sg_commit();
+    T(no_errors());
+    teardown();
+}
+
+UTEST(sokol_gfx_gl, draw_indirect_indexed_then_non_indexed) {
+    setup();
+    sg_pipeline indexed_pip = make_draw_pipeline(SG_PRIMITIVETYPE_TRIANGLES, SG_INDEXTYPE_UINT32);
+    sg_pipeline pip = make_draw_pipeline(SG_PRIMITIVETYPE_TRIANGLES, SG_INDEXTYPE_NONE);
+    sg_buffer vbuf = make_vertex_buffer();
+    static const uint32_t indices[6] = { 0, 1, 2, 0, 2, 1 };
+    sg_buffer ibuf = sg_make_buffer(&(sg_buffer_desc){ .usage.index_buffer = true, .data = SG_RANGE(indices) });
+    const sg_draw_indirect_indexed_args args[2] = { { 6, 1, 0, 0, 0 }, { 3, 4, 3, -1, 2 } };
+    sg_buffer abuf = sg_make_buffer(&(sg_buffer_desc){ .usage.indirect_buffer = true, .data = SG_RANGE(args) });
+    const GLuint gl_abuf = query_gl_buf(abuf, 0);
+    sg_begin_pass(&(sg_pass){ .swapchain = test_swapchain });
+    sg_apply_pipeline(indexed_pip);
+    sg_apply_bindings(&(sg_bindings){ .vertex_buffers[0] = vbuf, .index_buffer = ibuf });
+    gl_mock_clear_calls();
+    sg_draw_indirect(abuf, 0);
+    sg_draw_indirect(abuf, (int)sizeof(sg_draw_indirect_indexed_args));
+    // the index buffer comes from sg_apply_bindings()
+    T(gl_mock_bindings()->element_array_buffer == query_gl_buf(ibuf, 0));
+    // a non-indexed pipeline in the same pass switches to glDrawArraysIndirect
+    sg_apply_pipeline(pip);
+    sg_apply_bindings(&(sg_bindings){ .vertex_buffers[0] = vbuf });
+    sg_draw_indirect(abuf, 4);
+    T(gl_mock_count_calls(GL_MOCK_FUNC_glDrawElementsIndirect) == 2);
+    T(draw_elements_indirect_call(find_nth_call(GL_MOCK_FUNC_glDrawElementsIndirect, 0), GL_TRIANGLES, GL_UNSIGNED_INT, 0, gl_abuf));
+    T(draw_elements_indirect_call(find_nth_call(GL_MOCK_FUNC_glDrawElementsIndirect, 1), GL_TRIANGLES, GL_UNSIGNED_INT, 20, gl_abuf));
+    T(gl_mock_count_calls(GL_MOCK_FUNC_glDrawArraysIndirect) == 1);
+    T(draw_arrays_indirect_call(find_nth_call(GL_MOCK_FUNC_glDrawArraysIndirect, 0), GL_TRIANGLES, 4, gl_abuf));
+    T(find_nth_call(GL_MOCK_FUNC_glDrawElementsIndirect, 1) < find_nth_call(GL_MOCK_FUNC_glDrawArraysIndirect, 0));
+    T(count_direct_draws() == 0);
+    sg_end_pass();
+    sg_commit();
+    T(no_errors());
+    teardown();
+}
+
+// glDrawElementsIndirect() has no index buffer offset, sokol-gfx rejects
+// indexed indirect draws with sg_bindings.index_buffer_offset != 0
+UTEST(sokol_gfx_gl, draw_indirect_index_buffer_offset_rejected) {
+    setup();
+    sg_pipeline pip = make_draw_pipeline(SG_PRIMITIVETYPE_TRIANGLES, SG_INDEXTYPE_UINT16);
+    sg_buffer vbuf = make_vertex_buffer();
+    static const uint16_t indices[8] = { 0, 1, 2, 0, 0, 1, 2, 0 };
+    sg_buffer ibuf = sg_make_buffer(&(sg_buffer_desc){ .usage.index_buffer = true, .data = SG_RANGE(indices) });
+    const sg_draw_indirect_indexed_args args = { 3, 1, 0, 0, 0 };
+    sg_buffer abuf = sg_make_buffer(&(sg_buffer_desc){ .usage.indirect_buffer = true, .data = SG_RANGE(args) });
+    sg_begin_pass(&(sg_pass){ .swapchain = test_swapchain });
+    sg_apply_pipeline(pip);
+    sg_apply_bindings(&(sg_bindings){ .vertex_buffers[0] = vbuf, .index_buffer = ibuf, .index_buffer_offset = 8 });
+    gl_mock_clear_calls();
+    reset_log();
+    sg_draw_indirect(abuf, 0);
+    T(logged(SG_LOGITEM_VALIDATE_DRAW_INDIRECT_INDEX_BUFFER_OFFSET));
+    T(gl_mock_count_calls(GL_MOCK_FUNC_glDrawElementsIndirect) == 0);
+    // a direct draw passes the offset through the indices pointer
+    reset_log();
+    sg_draw(0, 3, 1);
+    T(no_errors());
+    const gl_mock_call_t* c = gl_mock_last_call(GL_MOCK_FUNC_glDrawElements);
+    TA(c != 0);
+    T(c->args[3].p == (const void*)(intptr_t)8);
+    sg_end_pass();
+    sg_commit();
+    teardown();
+}
+
+UTEST(sokol_gfx_gl, dispatch_indirect) {
+    setup();
+    sg_pipeline pip = make_compute_pipeline(CS_NO_SBUF);
+    const sg_dispatch_indirect_args args[2] = { { 2, 3, 4 }, { 5, 6, 7 } };
+    sg_buffer abuf = sg_make_buffer(&(sg_buffer_desc){ .usage.indirect_buffer = true, .data = SG_RANGE(args) });
+    const GLuint gl_abuf = query_gl_buf(abuf, 0);
+    sg_commit();
+    sg_begin_pass(&(sg_pass){ .compute = true });
+    sg_apply_pipeline(pip);
+    gl_mock_clear_calls();
+    sg_dispatch_indirect(abuf, 0);
+    sg_dispatch_indirect(abuf, (int)sizeof(sg_dispatch_indirect_args));
+    sg_dispatch(1, 2, 3);
+    T(gl_mock_count_calls(GL_MOCK_FUNC_glDispatchComputeIndirect) == 2);
+    T(dispatch_indirect_call(find_nth_call(GL_MOCK_FUNC_glDispatchComputeIndirect, 0), 0, gl_abuf));
+    T(dispatch_indirect_call(find_nth_call(GL_MOCK_FUNC_glDispatchComputeIndirect, 1), 12, gl_abuf));
+    // a direct dispatch after indirect dispatches takes the direct path
+    T(gl_mock_count_calls(GL_MOCK_FUNC_glDispatchCompute) == 1);
+    T(find_nth_call(GL_MOCK_FUNC_glDispatchComputeIndirect, 1) < find_nth_call(GL_MOCK_FUNC_glDispatchCompute, 0));
+    // dispatch args have their own bind point, bound once
+    T(count_bind_buffer(GL_DISPATCH_INDIRECT_BUFFER) == 1);
+    T(count_bind_buffer(GL_DRAW_INDIRECT_BUFFER) == 0);
+    T(gl_mock_count_calls(GL_MOCK_FUNC_glMemoryBarrier) == 0);
+    sg_end_pass();
+    sg_commit();
+    T(no_errors());
+    teardown();
+}
+
+// args written by a compute shader need one GL_COMMAND_BARRIER_BIT barrier
+// before the first indirect draw which reads them
+UTEST(sokol_gfx_gl, draw_indirect_barrier_after_compute_write) {
+    setup();
+    sg_pipeline rw_pip = make_compute_pipeline(CS_READWRITE_SBUF);
+    sg_pipeline ro_pip = make_compute_pipeline(CS_READONLY_SBUF);
+    sg_pipeline pip = make_draw_pipeline(SG_PRIMITIVETYPE_TRIANGLES, SG_INDEXTYPE_NONE);
+    sg_buffer vbuf = make_vertex_buffer();
+    sg_buffer abuf = sg_make_buffer(&(sg_buffer_desc){
+        .usage = { .storage_buffer = true, .indirect_buffer = true },
+        .size = sizeof(sg_draw_indirect_args),
+    });
+    sg_view abuf_view = sg_make_view(&(sg_view_desc){ .storage_buffer.buffer = abuf });
+    const GLuint gl_abuf = query_gl_buf(abuf, 0);
+    sg_enable_stats();
+    sg_commit();
+
+    // frame 1: compute writes the args, the render pass reads them twice
+    sg_begin_pass(&(sg_pass){ .compute = true });
+    sg_apply_pipeline(rw_pip);
+    sg_apply_bindings(&(sg_bindings){ .views[0] = abuf_view });
+    sg_dispatch(1, 1, 1);
+    sg_end_pass();
+    gl_mock_clear_calls();
+    sg_begin_pass(&(sg_pass){ .swapchain = test_swapchain });
+    sg_apply_pipeline(pip);
+    sg_apply_bindings(&(sg_bindings){ .vertex_buffers[0] = vbuf });
+    sg_draw_indirect(abuf, 0);
+    sg_draw_indirect(abuf, 0);
+    sg_end_pass();
+    GLbitfield bits = 0;
+    T(count_barriers(&bits) == 1);
+    T(bits == GL_COMMAND_BARRIER_BIT);
+    T(gl_mock_find_call(GL_MOCK_FUNC_glMemoryBarrier, 0) < find_nth_call(GL_MOCK_FUNC_glDrawArraysIndirect, 0));
+    T(draw_arrays_indirect_call(find_nth_call(GL_MOCK_FUNC_glDrawArraysIndirect, 1), GL_TRIANGLES, 0, gl_abuf));
+    sg_commit();
+    T(sg_query_stats().prev_frame.gl.num_memory_barriers == 1);
+
+    // frame 2: compute only reads the args, so the indirect draw needs no barrier
+    // (the read-only binding gets a storage barrier for the unconsumed frame 1 write)
+    gl_mock_clear_calls();
+    sg_begin_pass(&(sg_pass){ .compute = true });
+    sg_apply_pipeline(ro_pip);
+    sg_apply_bindings(&(sg_bindings){ .views[0] = abuf_view });
+    sg_dispatch(1, 1, 1);
+    sg_end_pass();
+    T(count_barriers(&bits) == 1);
+    T(bits == GL_SHADER_STORAGE_BARRIER_BIT);
+    gl_mock_clear_calls();
+    sg_begin_pass(&(sg_pass){ .swapchain = test_swapchain });
+    sg_apply_pipeline(pip);
+    sg_apply_bindings(&(sg_bindings){ .vertex_buffers[0] = vbuf });
+    sg_draw_indirect(abuf, 0);
+    sg_end_pass();
+    T(count_barriers(0) == 0);
+    T(gl_mock_count_calls(GL_MOCK_FUNC_glDrawArraysIndirect) == 1);
+    sg_commit();
+    sg_disable_stats();
+    T(no_errors());
+    teardown();
+}
+
+UTEST(sokol_gfx_gl, dispatch_indirect_barrier_after_compute_write) {
+    setup();
+    sg_pipeline rw_pip = make_compute_pipeline(CS_READWRITE_SBUF);
+    sg_pipeline pip = make_compute_pipeline(CS_NO_SBUF);
+    sg_buffer abuf = sg_make_buffer(&(sg_buffer_desc){
+        .usage = { .storage_buffer = true, .indirect_buffer = true },
+        .size = sizeof(sg_dispatch_indirect_args),
+    });
+    sg_view abuf_view = sg_make_view(&(sg_view_desc){ .storage_buffer.buffer = abuf });
+    const GLuint gl_abuf = query_gl_buf(abuf, 0);
+    sg_begin_pass(&(sg_pass){ .compute = true });
+    sg_apply_pipeline(rw_pip);
+    sg_apply_bindings(&(sg_bindings){ .views[0] = abuf_view });
+    sg_dispatch(1, 1, 1);
+    gl_mock_clear_calls();
+    // the next dispatch in the same pass reads the args
+    sg_apply_pipeline(pip);
+    sg_dispatch_indirect(abuf, 0);
+    sg_dispatch_indirect(abuf, 0);
+    sg_end_pass();
+    GLbitfield bits = 0;
+    T(count_barriers(&bits) == 1);
+    T(bits == GL_COMMAND_BARRIER_BIT);
+    T(gl_mock_find_call(GL_MOCK_FUNC_glMemoryBarrier, 0) < find_nth_call(GL_MOCK_FUNC_glDispatchComputeIndirect, 0));
+    T(gl_mock_count_calls(GL_MOCK_FUNC_glDispatchComputeIndirect) == 2);
+    T(dispatch_indirect_call(find_nth_call(GL_MOCK_FUNC_glDispatchComputeIndirect, 1), 0, gl_abuf));
+    sg_commit();
+    T(no_errors());
+    teardown();
+}
+
+// write_transient args: written with glBufferSubData, the indirect draw reads the active slot
+UTEST(sokol_gfx_gl, draw_indirect_write_transient_uses_active_slot) {
+    setup();
+    sg_pipeline pip = make_draw_pipeline(SG_PRIMITIVETYPE_TRIANGLES, SG_INDEXTYPE_NONE);
+    sg_buffer vbuf = make_vertex_buffer();
+    sg_buffer abuf = sg_make_buffer(&(sg_buffer_desc){ .usage = { .indirect_buffer = true, .write_transient = true }, .size = 32 });
+    GLuint bound[2] = { 0, 0 };
+    for (int frame = 0; frame < 2; frame++) {
+        const sg_draw_indirect_args args = { .num_elements = (uint32_t)(3 + frame), .num_instances = 1 };
+        gl_mock_clear_calls();
+        sg_write_buffer_transient(&(sg_write_buffer_desc){ .src.data = SG_RANGE(args), .dst.buffer = abuf });
+        const gl_mock_call_t* c = gl_mock_last_call(GL_MOCK_FUNC_glBufferSubData);
+        TA(c != 0);
+        T(c->args[0].i == GL_DRAW_INDIRECT_BUFFER);
+        sg_begin_pass(&(sg_pass){ .swapchain = test_swapchain });
+        sg_apply_pipeline(pip);
+        sg_apply_bindings(&(sg_bindings){ .vertex_buffers[0] = vbuf });
+        sg_draw_indirect(abuf, 0);
+        sg_end_pass();
+        const int draw_idx = find_nth_call(GL_MOCK_FUNC_glDrawArraysIndirect, 0);
+        TA(draw_idx >= 0);
+        bound[frame] = (GLuint)gl_mock_call(draw_idx)->args[2].i;
+        T(bound[frame] == query_active_gl_buf(abuf));
+        T(gl_mock_find_call(GL_MOCK_FUNC_glBufferSubData, 0) < draw_idx);
+        T(gl_mock_count_calls(GL_MOCK_FUNC_glMemoryBarrier) == 0);
+        sg_commit();
+    }
+    // each frame's first write moves to the next slot (SG_NUM_INFLIGHT_FRAMES >= 2)
+    T(bound[0] != bound[1]);
+    T(no_errors());
+    teardown();
+}
+
+UTEST(sokol_gfx_gl, destroy_bound_indirect_buffer_unbinds_it) {
+    setup();
+    sg_pipeline pip = make_draw_pipeline(SG_PRIMITIVETYPE_TRIANGLES, SG_INDEXTYPE_NONE);
+    sg_pipeline cpip = make_compute_pipeline(CS_NO_SBUF);
+    sg_buffer vbuf = make_vertex_buffer();
+    static const uint32_t args[8] = { 3, 1, 0, 0, 1, 1, 1, 0 };
+    sg_buffer abuf = sg_make_buffer(&(sg_buffer_desc){ .usage.indirect_buffer = true, .data = SG_RANGE(args) });
+    const GLuint gl_abuf = query_gl_buf(abuf, 0);
+    sg_begin_pass(&(sg_pass){ .swapchain = test_swapchain });
+    sg_apply_pipeline(pip);
+    sg_apply_bindings(&(sg_bindings){ .vertex_buffers[0] = vbuf });
+    sg_draw_indirect(abuf, 0);
+    sg_end_pass();
+    sg_begin_pass(&(sg_pass){ .compute = true });
+    sg_apply_pipeline(cpip);
+    sg_dispatch_indirect(abuf, 16);
+    sg_end_pass();
+    T(gl_mock_bindings()->draw_indirect_buffer == gl_abuf);
+    T(gl_mock_bindings()->dispatch_indirect_buffer == gl_abuf);
+    // destroy before sg_commit(), which would soft-clear the binding cache
+    gl_mock_clear_calls();
+    sg_destroy_buffer(abuf);
+    const int draw_unbind = find_call_arg0(GL_MOCK_FUNC_glBindBuffer, 0, GL_DRAW_INDIRECT_BUFFER);
+    const int dispatch_unbind = find_call_arg0(GL_MOCK_FUNC_glBindBuffer, 0, GL_DISPATCH_INDIRECT_BUFFER);
+    const int del = gl_mock_find_call(GL_MOCK_FUNC_glDeleteBuffers, 0);
+    TA((draw_unbind >= 0) && (dispatch_unbind >= 0) && (del >= 0));
+    T(gl_mock_call(draw_unbind)->args[1].i == 0);
+    T(gl_mock_call(dispatch_unbind)->args[1].i == 0);
+    T((draw_unbind < del) && (dispatch_unbind < del));
+    T(gl_mock_bindings()->draw_indirect_buffer == 0);
+    T(gl_mock_bindings()->dispatch_indirect_buffer == 0);
+    sg_commit();
+    T(no_errors());
+    teardown();
+}
+
+// sg_commit() soft-clears the indirect bind points, sg_reset_state_cache()
+// forgets them so that GL changes outside sokol-gfx don't leave a stale cache
+UTEST(sokol_gfx_gl, indirect_bindings_cleared_by_commit_and_reset_state_cache) {
+    setup();
+    sg_pipeline pip = make_draw_pipeline(SG_PRIMITIVETYPE_TRIANGLES, SG_INDEXTYPE_NONE);
+    sg_buffer vbuf = make_vertex_buffer();
+    const sg_draw_indirect_args args = { 3, 1, 0, 0 };
+    sg_buffer abuf = sg_make_buffer(&(sg_buffer_desc){ .usage.indirect_buffer = true, .data = SG_RANGE(args) });
+    const GLuint gl_abuf = query_gl_buf(abuf, 0);
+    sg_commit();
+    T(gl_mock_bindings()->draw_indirect_buffer == 0);
+    sg_begin_pass(&(sg_pass){ .swapchain = test_swapchain });
+    sg_apply_pipeline(pip);
+    sg_apply_bindings(&(sg_bindings){ .vertex_buffers[0] = vbuf });
+    sg_draw_indirect(abuf, 0);
+    sg_end_pass();
+    T(gl_mock_bindings()->draw_indirect_buffer == gl_abuf);
+    sg_commit();
+    T(gl_mock_bindings()->draw_indirect_buffer == 0);
+
+    // bind the args again, then GL code outside sokol-gfx binds another buffer
+    sg_begin_pass(&(sg_pass){ .swapchain = test_swapchain });
+    sg_apply_pipeline(pip);
+    sg_apply_bindings(&(sg_bindings){ .vertex_buffers[0] = vbuf });
+    sg_draw_indirect(abuf, 0);
+    sg_end_pass();
+    GLuint gl_other = 0;
+    glGenBuffers(1, &gl_other);
+    glBindBuffer(GL_DRAW_INDIRECT_BUFFER, gl_other);
+    sg_reset_state_cache();
+    T(gl_mock_bindings()->draw_indirect_buffer == 0);
+    T(gl_mock_bindings()->dispatch_indirect_buffer == 0);
+    // the next indirect draw must bind the args buffer again
+    gl_mock_clear_calls();
+    sg_begin_pass(&(sg_pass){ .swapchain = test_swapchain });
+    sg_apply_pipeline(pip);
+    sg_apply_bindings(&(sg_bindings){ .vertex_buffers[0] = vbuf });
+    sg_draw_indirect(abuf, 0);
+    sg_end_pass();
+    T(draw_arrays_indirect_call(find_nth_call(GL_MOCK_FUNC_glDrawArraysIndirect, 0), GL_TRIANGLES, 0, gl_abuf));
+    sg_commit();
+    glDeleteBuffers(1, &gl_other);
+    T(no_errors());
+    teardown();
+}
+#else
+// without compute support (GL 4.1, GLES 3.0) indirect buffers are rejected,
+// and the GL backend never touches the indirect bind points
+UTEST(sokol_gfx_gl, indirect_buffer_rejected_without_compute) {
+    setup();
+    T(!sg_query_features().compute);
+    // the forced state cache reset in sg_setup() skips the indirect bind points
+    T(find_call_arg0(GL_MOCK_FUNC_glBindBuffer, 0, GL_DRAW_INDIRECT_BUFFER) < 0);
+    T(find_call_arg0(GL_MOCK_FUNC_glBindBuffer, 0, GL_DISPATCH_INDIRECT_BUFFER) < 0);
+    sg_pipeline pip = sg_make_pipeline(&(sg_pipeline_desc){
+        .shader = make_test_shader(),
+        .layout.attrs[0].format = SG_VERTEXFORMAT_FLOAT3,
+    });
+    static const float verts[9] = {0};
+    sg_buffer vbuf = sg_make_buffer(&(sg_buffer_desc){ .data = SG_RANGE(verts) });
+    gl_mock_clear_calls();
+    reset_log();
+    static const uint32_t args[4] = { 3, 1, 0, 0 };
+    sg_buffer abuf = sg_make_buffer(&(sg_buffer_desc){ .usage.indirect_buffer = true, .data = SG_RANGE(args) });
+    T(sg_query_buffer_state(abuf) == SG_RESOURCESTATE_FAILED);
+    T(logged(SG_LOGITEM_VALIDATE_BUFFERDESC_INDIRECTBUFFER_SUPPORTED));
+    T(gl_mock_count_calls(GL_MOCK_FUNC_glGenBuffers) == 0);
+    // indirect draws with the failed buffer are a silent no-op
+    sg_begin_pass(&(sg_pass){ .swapchain = test_swapchain });
+    sg_apply_pipeline(pip);
+    sg_apply_bindings(&(sg_bindings){ .vertex_buffers[0] = vbuf });
+    sg_draw_indirect(abuf, 0);
+    sg_end_pass();
+    sg_reset_state_cache();
+    sg_commit();
+    T(gl_mock_count_calls(GL_MOCK_FUNC_glDrawArraysIndirect) == 0);
+    T(find_call_arg0(GL_MOCK_FUNC_glBindBuffer, 0, GL_DRAW_INDIRECT_BUFFER) < 0);
+    T(find_call_arg0(GL_MOCK_FUNC_glBindBuffer, 0, GL_DISPATCH_INDIRECT_BUFFER) < 0);
     teardown();
 }
 #endif

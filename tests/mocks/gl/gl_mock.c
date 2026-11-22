@@ -273,6 +273,8 @@ static gl_mock_buffer_info_t* _glm_cur_buf(GLenum target) {
         case GL_COPY_READ_BUFFER: name = _glm.bindings.copy_read_buffer; break;
         case GL_COPY_WRITE_BUFFER: name = _glm.bindings.copy_write_buffer; break;
         case GL_PIXEL_UNPACK_BUFFER: name = _glm.bindings.pixel_unpack_buffer; break;
+        case GL_DRAW_INDIRECT_BUFFER: name = _glm.bindings.draw_indirect_buffer; break;
+        case GL_DISPATCH_INDIRECT_BUFFER: name = _glm.bindings.dispatch_indirect_buffer; break;
         default: assert(false && "gl_mock: unknown buffer target"); break;
     }
     if (_glm_valid(GL_MOCK_OBJ_BUFFER, name)) {
@@ -390,6 +392,8 @@ static void _glm_unbind_buffer(GLuint name) {
     if (_glm.bindings.copy_read_buffer == name) { _glm.bindings.copy_read_buffer = 0; }
     if (_glm.bindings.copy_write_buffer == name) { _glm.bindings.copy_write_buffer = 0; }
     if (_glm.bindings.pixel_unpack_buffer == name) { _glm.bindings.pixel_unpack_buffer = 0; }
+    if (_glm.bindings.draw_indirect_buffer == name) { _glm.bindings.draw_indirect_buffer = 0; }
+    if (_glm.bindings.dispatch_indirect_buffer == name) { _glm.bindings.dispatch_indirect_buffer = 0; }
     for (int i = 0; i < GL_MOCK_MAX_BUFFER_BINDINGS; i++) {
         if (_glm.sbuf_bindings[i].buffer == name) {
             memset(&_glm.sbuf_bindings[i], 0, sizeof(_glm.sbuf_bindings[i]));
@@ -737,6 +741,8 @@ void glBindBuffer(GLenum target, GLuint buffer) {
         case GL_COPY_READ_BUFFER: _glm.bindings.copy_read_buffer = buffer; break;
         case GL_COPY_WRITE_BUFFER: _glm.bindings.copy_write_buffer = buffer; break;
         case GL_PIXEL_UNPACK_BUFFER: _glm.bindings.pixel_unpack_buffer = buffer; break;
+        case GL_DRAW_INDIRECT_BUFFER: _glm.bindings.draw_indirect_buffer = buffer; break;
+        case GL_DISPATCH_INDIRECT_BUFFER: _glm.bindings.dispatch_indirect_buffer = buffer; break;
         default: assert(false && "gl_mock: unknown buffer target"); break;
     }
     if (_glm_valid(GL_MOCK_OBJ_BUFFER, buffer)) {
@@ -1736,6 +1742,19 @@ void glMemoryBarrier(GLbitfield barriers) {
     _GLM_REC(glMemoryBarrier, _glm_ai(barriers));
 }
 
+// the indirect calls record the bound indirect buffer as extra last argument
+void glDrawArraysIndirect(GLenum mode, const void* indirect) {
+    _GLM_REC(glDrawArraysIndirect, _glm_ai(mode), _glm_ai((int64_t)(intptr_t)indirect), _glm_ai(_glm.bindings.draw_indirect_buffer));
+}
+
+void glDrawElementsIndirect(GLenum mode, GLenum type, const void* indirect) {
+    _GLM_REC(glDrawElementsIndirect, _glm_ai(mode), _glm_ai(type), _glm_ai((int64_t)(intptr_t)indirect), _glm_ai(_glm.bindings.draw_indirect_buffer));
+}
+
+void glDispatchComputeIndirect(GLintptr indirect) {
+    _GLM_REC(glDispatchComputeIndirect, _glm_ai(indirect), _glm_ai(_glm.bindings.dispatch_indirect_buffer));
+}
+
 void glCopyBufferSubData(GLenum readTarget, GLenum writeTarget, GLintptr readOffset, GLintptr writeOffset, GLsizeiptr size) {
     _GLM_REC(glCopyBufferSubData, _glm_ai(readTarget), _glm_ai(writeTarget), _glm_ai(readOffset), _glm_ai(writeOffset), _glm_ai(size));
     gl_mock_buffer_info_t* src = _glm_cur_buf(readTarget);
@@ -1749,6 +1768,28 @@ void glCopyBufferSubData(GLenum readTarget, GLenum writeTarget, GLintptr readOff
         src->num_copy_read++;
     }
     if (dst) {
+        dst->num_copy_write++;
+    }
+}
+
+// GL 4.3 / GLES 3.2
+void glCopyImageSubData(GLuint srcName, GLenum srcTarget, GLint srcLevel, GLint srcX, GLint srcY, GLint srcZ, GLuint dstName, GLenum dstTarget, GLint dstLevel, GLint dstX, GLint dstY, GLint dstZ, GLsizei srcWidth, GLsizei srcHeight, GLsizei srcDepth) {
+    _GLM_REC(glCopyImageSubData,
+        _glm_ai(srcName), _glm_ai(srcTarget), _glm_ai(srcLevel), _glm_ai(srcX), _glm_ai(srcY), _glm_ai(srcZ),
+        _glm_ai(dstName), _glm_ai(dstTarget), _glm_ai(dstLevel), _glm_ai(dstX), _glm_ai(dstY), _glm_ai(dstZ),
+        _glm_ai(srcWidth), _glm_ai(srcHeight), _glm_ai(srcDepth));
+    // a real GL raises GL_INVALID_VALUE / GL_INVALID_OPERATION for these, the mock asserts
+    assert(_glm_valid(GL_MOCK_OBJ_TEXTURE, srcName) && _glm_valid(GL_MOCK_OBJ_TEXTURE, dstName));
+    assert((srcLevel >= 0) && (dstLevel >= 0));
+    assert((srcX >= 0) && (srcY >= 0) && (srcZ >= 0) && (dstX >= 0) && (dstY >= 0) && (dstZ >= 0));
+    assert((srcWidth > 0) && (srcHeight > 0) && (srcDepth > 0));
+    if (_glm_valid(GL_MOCK_OBJ_TEXTURE, srcName) && _glm_valid(GL_MOCK_OBJ_TEXTURE, dstName)) {
+        gl_mock_texture_info_t* src = &_glm.texture[_glm_idx(srcName)];
+        gl_mock_texture_info_t* dst = &_glm.texture[_glm_idx(dstName)];
+        assert(_glm_norm_tex_target(srcTarget) == src->target);
+        assert(_glm_norm_tex_target(dstTarget) == dst->target);
+        assert(src->samples == dst->samples);
+        src->num_copy_read++;
         dst->num_copy_write++;
     }
 }

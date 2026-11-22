@@ -12,6 +12,7 @@
 #define SOKOL_TRACE_HOOKS
 #include "sokol_gfx.h"
 #include "utest.h"
+#include <limits.h>     // INT_MAX
 
 #define T(b) EXPECT_TRUE(b)
 
@@ -28,9 +29,6 @@ static void test_logger(const char* tag, uint32_t log_level, uint32_t log_item_i
     (void)user_data;
     if (num_log_called < MAX_LOGITEMS) {
         log_items[num_log_called++] = log_item_id;
-    }
-    if (message_or_null) {
-        printf("%s\n", message_or_null);
     }
 }
 
@@ -374,7 +372,7 @@ UTEST(sokol_gfx, make_destroy_images) {
     sg_image_desc desc = {
         .width = 8,
         .height = 8,
-        .data.mip_levels[0] = SG_RANGE(data)
+        .data = SG_RANGE(data)
     };
     for (int i = 0; i < 3; i++) {
         img[i] = sg_make_image(&desc);
@@ -391,10 +389,8 @@ UTEST(sokol_gfx, make_destroy_images) {
         T(imgptr->cmn.height == 8);
         T(imgptr->cmn.num_slices == 1);
         T(imgptr->cmn.num_mipmaps == 1);
-        T(imgptr->cmn.usage.immutable);
         T(imgptr->cmn.pixel_format == SG_PIXELFORMAT_RGBA8);
         T(imgptr->cmn.sample_count == 1);
-        T(imgptr->cmn.upd_frame_index == 0);
         T(imgptr->cmn.num_slots == 1);
         T(imgptr->cmn.active_slot == 0);
     }
@@ -446,6 +442,55 @@ UTEST(sokol_gfx, make_destroy_samplers) {
         T(sg_query_sampler_state(smp[i]) == SG_RESOURCESTATE_INVALID);
         T((i+1) == _sg.pools.sampler_pool.queue_top);
     }
+    sg_shutdown();
+}
+
+UTEST(sokol_gfx, shader_texture_without_sampler) {
+    setup(&(sg_desc){0});
+    sg_shader shd = sg_make_shader(&(sg_shader_desc){
+        .views[0].texture = { .stage = SG_SHADERSTAGE_VERTEX, .image_type = SG_IMAGETYPE_2D,
+            .sample_type = SG_IMAGESAMPLETYPE_UNFILTERABLE_FLOAT },
+        .views[1].texture = { .stage = SG_SHADERSTAGE_FRAGMENT, .image_type = SG_IMAGETYPE_ARRAY,
+            .sample_type = SG_IMAGESAMPLETYPE_UINT },
+    });
+    T(sg_query_shader_state(shd) == SG_RESOURCESTATE_VALID);
+    const _sg_shader_t* shader = _sg_lookup_shader(shd.id);
+    T(shader->cmn.views[0].view_type == SG_VIEWTYPE_TEXTURE);
+    T(shader->cmn.views[1].view_type == SG_VIEWTYPE_TEXTURE);
+    T(num_log_called == 0);
+    sg_shutdown();
+}
+
+UTEST(sokol_gfx, shader_texture_load_and_sample) {
+    setup(&(sg_desc){0});
+    sg_shader_desc desc = {
+        .views[0].texture = { .stage = SG_SHADERSTAGE_FRAGMENT, .image_type = SG_IMAGETYPE_2D,
+            .sample_type = SG_IMAGESAMPLETYPE_UNFILTERABLE_FLOAT },
+        .views[1].texture = { .stage = SG_SHADERSTAGE_FRAGMENT, .image_type = SG_IMAGETYPE_2D,
+            .sample_type = SG_IMAGESAMPLETYPE_FLOAT },
+        .samplers[0] = { .stage = SG_SHADERSTAGE_FRAGMENT, .sampler_type = SG_SAMPLERTYPE_FILTERING },
+        .texture_sampler_pairs[0] = { .stage = SG_SHADERSTAGE_FRAGMENT, .view_slot = 1, .sampler_slot = 0 },
+    };
+    sg_shader shd = sg_make_shader(&desc);
+    T(sg_query_shader_state(shd) == SG_RESOURCESTATE_VALID);
+    T(num_log_called == 0);
+    sg_destroy_shader(shd);
+    // Sampling the unfilterable texture must still fail.
+    desc.texture_sampler_pairs[0].view_slot = 0;
+    shd = sg_make_shader(&desc);
+    T(sg_query_shader_state(shd) == SG_RESOURCESTATE_FAILED);
+    T(log_items[0] == SG_LOGITEM_VALIDATE_SHADERDESC_NONFILTERING_SAMPLER_REQUIRED);
+    sg_shutdown();
+}
+
+UTEST(sokol_gfx, shader_unused_sampler_rejected) {
+    setup(&(sg_desc){0});
+    sg_shader shd = sg_make_shader(&(sg_shader_desc){
+        .views[0].texture = { .stage = SG_SHADERSTAGE_FRAGMENT, .image_type = SG_IMAGETYPE_2D },
+        .samplers[0] = { .stage = SG_SHADERSTAGE_FRAGMENT, .sampler_type = SG_SAMPLERTYPE_FILTERING },
+    });
+    T(sg_query_shader_state(shd) == SG_RESOURCESTATE_FAILED);
+    T(log_items[0] == SG_LOGITEM_VALIDATE_SHADERDESC_SAMPLER_NOT_REFERENCED_BY_TEXTURE_SAMPLER_PAIRS);
     sg_shutdown();
 }
 
@@ -610,7 +655,9 @@ UTEST(sokol_gfx, query_image_defaults) {
     T(!desc.usage.color_attachment);
     T(!desc.usage.resolve_attachment);
     T(!desc.usage.depth_stencil_attachment);
-    T(desc.usage.immutable);
+    T(!desc.usage.copy_dst);
+    T(!desc.usage.write_transient);
+    T(!desc.usage.write_unsealed);
     T(desc.num_mipmaps == 1);
     T(desc.pixel_format == SG_PIXELFORMAT_RGBA8);
     T(desc.sample_count == 1);
@@ -968,15 +1015,14 @@ UTEST(sokol_gfx, query_image_desc) {
     T(!i0_desc.usage.resolve_attachment);
     T(!i0_desc.usage.depth_stencil_attachment);
     T(i0_desc.usage.copy_dst);
-    T(!i0_desc.usage.immutable);
     T(i0_desc.width == 256);
     T(i0_desc.height == 512);
     T(i0_desc.num_slices == 1);
     T(i0_desc.num_mipmaps == 1);
     T(i0_desc.pixel_format == SG_PIXELFORMAT_R8);
     T(i0_desc.sample_count == 1);
-    T(i0_desc.data.mip_levels[0].ptr == 0);
-    T(i0_desc.data.mip_levels[0].size == 0);
+    T(i0_desc.data.ptr == 0);
+    T(i0_desc.data.size == 0);
     T(i0_desc.gl_texture == 0);
     T(i0_desc.gl_texture_target == 0);
     T(i0_desc.mtl_texture == 0);
@@ -1406,11 +1452,20 @@ UTEST(sokol_gfx, view_uninit_count) {
     sg_shutdown();
 }
 
+// copy sources with write_transient usage must be written in the current frame
+static sg_buffer write_transient_once(sg_buffer buf) {
+    if (sg_query_buffer_state(buf) == SG_RESOURCESTATE_VALID) {
+        const uint32_t data = 0;
+        sg_write_buffer_transient(&(sg_write_buffer_desc){ .src.data = SG_RANGE(data), .dst.buffer = buf, .size = sizeof(data) });
+    }
+    return buf;
+}
+
 static sg_buffer create_staging_buffer(size_t size) {
-    return sg_make_buffer(&(sg_buffer_desc){
+    return write_transient_once(sg_make_buffer(&(sg_buffer_desc){
         .size = size,
         .usage = { .staging_buffer = true, .write_transient = true, .copy_src = true },
-    });
+    }));
 }
 
 static sg_buffer create_copy_dst_buffer(size_t size) {
@@ -1513,7 +1568,7 @@ UTEST(sokol_gfx, copy_buffer_to_buffer_validate_size_and_offsets) {
 static sg_buffer create_copy_src_buffer(sg_buffer_usage usage, size_t size) {
     usage.copy_src = true;
     usage.write_transient = true;
-    return sg_make_buffer(&(sg_buffer_desc){ .size = size, .usage = usage });
+    return write_transient_once(sg_make_buffer(&(sg_buffer_desc){ .size = size, .usage = usage }));
 }
 
 static sg_image create_copy_dst_image(int width, int height) {
@@ -2252,11 +2307,11 @@ UTEST(sokol_gfx, copy_buffer_to_image_negative_bytes_per_row) {
         .src = { .buffer = src, .bytes_per_row = -64, .bytes_per_slice = 1024 },
         .dst.image = dst,
     });
+    // NOTE: SRC_OVERFLOW is skipped for invalid pitches
     T(log_items[0] == SG_LOGITEM_VALIDATE_COPYBUFFERTOIMAGE_BYTESPERROW_MULTIPLE_BLOCKSIZE);
     T(log_items[1] == SG_LOGITEM_VALIDATE_COPYBUFFERTOIMAGE_BYTESPERSLICE);
-    T(log_items[2] == SG_LOGITEM_VALIDATE_COPYBUFFERTOIMAGE_SRC_OVERFLOW);
-    T(log_items[3] == SG_LOGITEM_VALIDATION_FAILED);
-    T(num_log_called == 4);
+    T(log_items[2] == SG_LOGITEM_VALIDATION_FAILED);
+    T(num_log_called == 3);
     sg_shutdown();
 }
 
@@ -2358,6 +2413,909 @@ UTEST(sokol_gfx, copy_buffer_to_buffer_stats) {
     stats = sg_query_stats();
     T(stats.cur_frame.num_copy_buffer_to_buffer == 2);
     T(stats.cur_frame.size_copy_buffer_to_buffer == 32);
+    sg_shutdown();
+}
+
+// copy-image-to-image tests
+
+// images with copy_src and copy_dst usage, copy_dst removes the need for initial data
+static sg_image create_copy_image(sg_image_desc desc) {
+    desc.usage.copy_src = true;
+    desc.usage.copy_dst = true;
+    if (desc.pixel_format == _SG_PIXELFORMAT_DEFAULT) {
+        desc.pixel_format = SG_PIXELFORMAT_RGBA8;
+    }
+    return sg_make_image(&desc);
+}
+
+static sg_image create_copy_image_2d(int width, int height) {
+    return create_copy_image((sg_image_desc){ .width = width, .height = height });
+}
+
+// override backend feature after resource creation (dummy backend: false)
+static void set_copy_image_to_image_relaxed_pixel_format(bool relaxed) {
+    _sg.features.copy_image_to_image_relaxed_pixel_format = relaxed;
+}
+
+// expect exactly the given validation errors, followed by VALIDATION_FAILED
+#define T_COPYIMG_ERRORS(...) { \
+    const sg_log_item expected[] = { __VA_ARGS__ }; \
+    const int num_expected = (int)(sizeof(expected) / sizeof(expected[0])); \
+    T(num_log_called == (num_expected + 1)); \
+    for (int log_idx = 0; log_idx < num_expected; log_idx++) { \
+        T(log_items[log_idx] == expected[log_idx]); \
+    } \
+    T(log_items[num_expected] == SG_LOGITEM_VALIDATION_FAILED); \
+}
+
+UTEST(sokol_gfx, copy_image_to_image_ok) {
+    setup(&(sg_desc){0});
+    sg_image src = create_copy_image_2d(16, 16);
+    sg_image dst = create_copy_image_2d(16, 16);
+    T(sg_query_image_state(src) == SG_RESOURCESTATE_VALID);
+    T(sg_query_image_state(dst) == SG_RESOURCESTATE_VALID);
+    reset_log_items();
+    sg_copy_image_to_image(&(sg_copy_image_to_image_desc){
+        .src = { .image = src, .x = 4, .y = 4 },
+        .dst = { .image = dst, .x = 8, .y = 0 },
+        .size = { .width = 8, .height = 8, .num_slices = 1 },
+    });
+    T(num_log_called == 0);
+    T(_sg_lookup_image(src.id)->cmn.validate.copy_src_frame_index == _sg.frame_index);
+    sg_shutdown();
+}
+
+// a copy-only src image (no copy_dst) must also work
+UTEST(sokol_gfx, copy_image_to_image_src_attachment_ok) {
+    setup(&(sg_desc){0});
+    sg_image src = sg_make_image(&(sg_image_desc){
+        .usage = { .color_attachment = true, .copy_src = true },
+        .width = 16,
+        .height = 16,
+        .pixel_format = SG_PIXELFORMAT_RGBA8,
+    });
+    sg_image dst = create_copy_dst_image(16, 16);
+    T(sg_query_image_state(src) == SG_RESOURCESTATE_VALID);
+    T(sg_query_image_state(dst) == SG_RESOURCESTATE_VALID);
+    reset_log_items();
+    sg_copy_image_to_image(&(sg_copy_image_to_image_desc){ .src.image = src, .dst.image = dst });
+    T(num_log_called == 0);
+    sg_shutdown();
+}
+
+// missing size items default to the rest of the src mip level (checked via the copied size in stats)
+UTEST(sokol_gfx, copy_image_to_image_default_size) {
+    setup(&(sg_desc){0});
+    sg_image src_2d = create_copy_image((sg_image_desc){ .width = 16, .height = 16, .num_mipmaps = 4 });
+    sg_image dst_2d = create_copy_image_2d(32, 32);
+    sg_image src_arr = create_copy_image((sg_image_desc){ .type = SG_IMAGETYPE_ARRAY, .width = 16, .height = 16, .num_slices = 4 });
+    sg_image dst_arr = create_copy_image((sg_image_desc){ .type = SG_IMAGETYPE_ARRAY, .width = 16, .height = 16, .num_slices = 4 });
+    sg_image src_3d = create_copy_image((sg_image_desc){ .type = SG_IMAGETYPE_3D, .width = 8, .height = 8, .num_slices = 8, .num_mipmaps = 2 });
+    sg_image dst_3d = create_copy_image((sg_image_desc){ .type = SG_IMAGETYPE_3D, .width = 8, .height = 8, .num_slices = 8 });
+    T(sg_query_image_state(src_2d) == SG_RESOURCESTATE_VALID);
+    T(sg_query_image_state(dst_2d) == SG_RESOURCESTATE_VALID);
+    T(sg_query_image_state(src_arr) == SG_RESOURCESTATE_VALID);
+    T(sg_query_image_state(dst_arr) == SG_RESOURCESTATE_VALID);
+    T(sg_query_image_state(src_3d) == SG_RESOURCESTATE_VALID);
+    T(sg_query_image_state(dst_3d) == SG_RESOURCESTATE_VALID);
+    reset_log_items();
+    sg_enable_stats();
+    uint32_t expected_size = 0;
+
+    // whole mip 0: 16*16*4
+    sg_copy_image_to_image(&(sg_copy_image_to_image_desc){ .src.image = src_2d, .dst.image = dst_2d });
+    expected_size += 16 * 16 * 4;
+    T(num_log_called == 0);
+    T(sg_query_stats().cur_frame.size_copy_buffer_to_image == 0);
+    T(sg_query_stats().cur_frame.size_copy_image_to_image == expected_size);
+
+    // rest of mip 0 from src offset: 12*8*4
+    sg_copy_image_to_image(&(sg_copy_image_to_image_desc){ .src = { .image = src_2d, .x = 4, .y = 8 }, .dst.image = dst_2d });
+    expected_size += 12 * 8 * 4;
+    T(num_log_called == 0);
+    T(sg_query_stats().cur_frame.size_copy_image_to_image == expected_size);
+
+    // whole mip 2: 4*4*4
+    sg_copy_image_to_image(&(sg_copy_image_to_image_desc){ .src = { .image = src_2d, .mip_level = 2 }, .dst.image = dst_2d });
+    expected_size += 4 * 4 * 4;
+    T(num_log_called == 0);
+    T(sg_query_stats().cur_frame.size_copy_image_to_image == expected_size);
+
+    // array slices 1..3: 16*16*4*3
+    sg_copy_image_to_image(&(sg_copy_image_to_image_desc){ .src = { .image = src_arr, .slice = 1 }, .dst.image = dst_arr });
+    expected_size += 16 * 16 * 4 * 3;
+    T(num_log_called == 0);
+    T(sg_query_stats().cur_frame.size_copy_image_to_image == expected_size);
+
+    // 3D mip 1, depth shrinks per mip: 4*4*4*4
+    sg_copy_image_to_image(&(sg_copy_image_to_image_desc){ .src = { .image = src_3d, .mip_level = 1 }, .dst.image = dst_3d });
+    expected_size += 4 * 4 * 4 * 4;
+    T(num_log_called == 0);
+    T(sg_query_stats().cur_frame.size_copy_image_to_image == expected_size);
+    T(sg_query_stats().cur_frame.num_copy_image_to_image == 5);
+    sg_shutdown();
+}
+
+UTEST(sokol_gfx, copy_image_to_image_validate_same_image) {
+    setup(&(sg_desc){0});
+    sg_image img = create_copy_image_2d(16, 16);
+    reset_log_items();
+    sg_copy_image_to_image(&(sg_copy_image_to_image_desc){
+        .src = { .image = img, .x = 0 },
+        .dst = { .image = img, .x = 8 },
+        .size = { .width = 8, .height = 8, .num_slices = 1 },
+    });
+    T_COPYIMG_ERRORS(SG_LOGITEM_VALIDATE_COPYIMAGETOIMAGE_SRC_VS_DST_IMAGE);
+    sg_shutdown();
+}
+
+UTEST(sokol_gfx, copy_image_to_image_validate_usage) {
+    setup(&(sg_desc){0});
+    // src without copy_src, dst without copy_dst
+    sg_image src = create_copy_dst_image(16, 16);
+    sg_image dst = sg_make_image(&(sg_image_desc){
+        .usage = { .color_attachment = true, .copy_src = true },
+        .width = 16,
+        .height = 16,
+        .pixel_format = SG_PIXELFORMAT_RGBA8,
+    });
+    T(sg_query_image_state(src) == SG_RESOURCESTATE_VALID);
+    T(sg_query_image_state(dst) == SG_RESOURCESTATE_VALID);
+    reset_log_items();
+    sg_copy_image_to_image(&(sg_copy_image_to_image_desc){ .src.image = src, .dst.image = dst });
+    T_COPYIMG_ERRORS(
+        SG_LOGITEM_VALIDATE_COPYIMAGETOIMAGE_COPY_SRC,
+        SG_LOGITEM_VALIDATE_COPYIMAGETOIMAGE_COPY_DST);
+    sg_shutdown();
+}
+
+UTEST(sokol_gfx, copy_image_to_image_validate_inside_pass) {
+    setup(&(sg_desc){0});
+    sg_image src = create_copy_image_2d(16, 16);
+    sg_image dst = create_copy_image_2d(16, 16);
+    reset_log_items();
+    sg_begin_pass(&(sg_pass){
+        .swapchain = { .width = 64, .height = 64, .sample_count = 1, .color_format = SG_PIXELFORMAT_RGBA8 },
+    });
+    sg_copy_image_to_image(&(sg_copy_image_to_image_desc){ .src.image = src, .dst.image = dst });
+    T_COPYIMG_ERRORS(SG_LOGITEM_VALIDATE_COPYIMAGETOIMAGE_INSIDE_PASS);
+    sg_end_pass();
+    sg_commit();
+    // ...and ok outside a pass
+    reset_log_items();
+    sg_copy_image_to_image(&(sg_copy_image_to_image_desc){ .src.image = src, .dst.image = dst });
+    T(num_log_called == 0);
+    sg_shutdown();
+}
+
+UTEST(sokol_gfx, copy_image_to_image_validate_3d_vs_other) {
+    setup(&(sg_desc){0});
+    sg_image img_2d = create_copy_image_2d(8, 8);
+    sg_image img_arr = create_copy_image((sg_image_desc){ .type = SG_IMAGETYPE_ARRAY, .width = 8, .height = 8, .num_slices = 4 });
+    sg_image img_3d = create_copy_image((sg_image_desc){ .type = SG_IMAGETYPE_3D, .width = 8, .height = 8, .num_slices = 4 });
+    T(sg_query_image_state(img_2d) == SG_RESOURCESTATE_VALID);
+    T(sg_query_image_state(img_arr) == SG_RESOURCESTATE_VALID);
+    T(sg_query_image_state(img_3d) == SG_RESOURCESTATE_VALID);
+    const sg_image others[2] = { img_2d, img_arr };
+    for (int i = 0; i < 2; i++) {
+        reset_log_items();
+        sg_copy_image_to_image(&(sg_copy_image_to_image_desc){
+            .src.image = img_3d,
+            .dst.image = others[i],
+            .size.num_slices = 1,
+        });
+        T_COPYIMG_ERRORS(SG_LOGITEM_VALIDATE_COPYIMAGETOIMAGE_3D_VS_OTHER);
+        reset_log_items();
+        sg_copy_image_to_image(&(sg_copy_image_to_image_desc){
+            .src.image = others[i],
+            .dst.image = img_3d,
+            .size.num_slices = 1,
+        });
+        T_COPYIMG_ERRORS(SG_LOGITEM_VALIDATE_COPYIMAGETOIMAGE_3D_VS_OTHER);
+    }
+    sg_shutdown();
+}
+
+// copies between 2D, array and cube images are allowed
+UTEST(sokol_gfx, copy_image_to_image_2d_array_cube_ok) {
+    setup(&(sg_desc){0});
+    sg_image img_2d = create_copy_image_2d(8, 8);
+    sg_image img_arr = create_copy_image((sg_image_desc){ .type = SG_IMAGETYPE_ARRAY, .width = 8, .height = 8, .num_slices = 4 });
+    sg_image img_cube = create_copy_image((sg_image_desc){ .type = SG_IMAGETYPE_CUBE, .width = 8, .height = 8, .num_slices = 6 });
+    T(sg_query_image_state(img_2d) == SG_RESOURCESTATE_VALID);
+    T(sg_query_image_state(img_arr) == SG_RESOURCESTATE_VALID);
+    T(sg_query_image_state(img_cube) == SG_RESOURCESTATE_VALID);
+    reset_log_items();
+    // array slices 1..3 => cube faces 2..4
+    sg_copy_image_to_image(&(sg_copy_image_to_image_desc){
+        .src = { .image = img_arr, .slice = 1 },
+        .dst = { .image = img_cube, .slice = 2 },
+    });
+    // cube face 5 => 2D
+    sg_copy_image_to_image(&(sg_copy_image_to_image_desc){
+        .src = { .image = img_cube, .slice = 5 },
+        .dst.image = img_2d,
+    });
+    // 2D => array slice 3
+    sg_copy_image_to_image(&(sg_copy_image_to_image_desc){
+        .src.image = img_2d,
+        .dst = { .image = img_arr, .slice = 3 },
+    });
+    T(num_log_called == 0);
+    sg_shutdown();
+}
+
+UTEST(sokol_gfx, copy_image_to_image_validate_format) {
+    setup(&(sg_desc){0});
+    sg_image src = create_copy_image_2d(16, 16);
+    sg_image dst_r8 = create_copy_image((sg_image_desc){ .width = 16, .height = 16, .pixel_format = SG_PIXELFORMAT_R8 });
+    sg_image dst_srgb = create_copy_image((sg_image_desc){ .width = 16, .height = 16, .pixel_format = SG_PIXELFORMAT_SRGB8A8 });
+    T(sg_query_image_state(src) == SG_RESOURCESTATE_VALID);
+    T(sg_query_image_state(dst_r8) == SG_RESOURCESTATE_VALID);
+    T(sg_query_image_state(dst_srgb) == SG_RESOURCESTATE_VALID);
+    reset_log_items();
+    sg_copy_image_to_image(&(sg_copy_image_to_image_desc){ .src.image = src, .dst.image = dst_r8 });
+    T_COPYIMG_ERRORS(SG_LOGITEM_VALIDATE_COPYIMAGETOIMAGE_SRC_VS_DST_FORMAT);
+    // also SRGB vs non-SRGB variant
+    reset_log_items();
+    sg_copy_image_to_image(&(sg_copy_image_to_image_desc){ .src.image = src, .dst.image = dst_srgb });
+    T_COPYIMG_ERRORS(SG_LOGITEM_VALIDATE_COPYIMAGETOIMAGE_SRC_VS_DST_FORMAT);
+    sg_shutdown();
+}
+
+// MSAA images cannot have copy_src usage, so they can't be copy sources
+UTEST(sokol_gfx, copy_image_to_image_msaa_src_not_valid) {
+    setup(&(sg_desc){0});
+    sg_image src = sg_make_image(&(sg_image_desc){
+        .usage = { .color_attachment = true, .copy_src = true },
+        .width = 16,
+        .height = 16,
+        .pixel_format = SG_PIXELFORMAT_RGBA8,
+        .sample_count = 4,
+    });
+    sg_image dst = create_copy_dst_image(16, 16);
+    T(sg_query_image_state(src) == SG_RESOURCESTATE_FAILED);
+    T(sg_query_image_state(dst) == SG_RESOURCESTATE_VALID);
+    reset_log_items();
+    sg_copy_image_to_image(&(sg_copy_image_to_image_desc){ .src.image = src, .dst.image = dst });
+    T(num_log_called == 1);
+    T(log_items[0] == SG_LOGITEM_COPY_IMAGE_TO_IMAGE_SRC_VALID);
+    sg_shutdown();
+}
+
+// the copy validation also rejects MSAA sources (bypass sg_make_image validation to reach it)
+UTEST(sokol_gfx, copy_image_to_image_validate_msaa) {
+    setup(&(sg_desc){0});
+    sg_image src = sg_make_image(&(sg_image_desc){
+        .usage.color_attachment = true,
+        .width = 16,
+        .height = 16,
+        .pixel_format = SG_PIXELFORMAT_RGBA8,
+        .sample_count = 4,
+    });
+    sg_image dst = create_copy_dst_image(16, 16);
+    T(sg_query_image_state(src) == SG_RESOURCESTATE_VALID);
+    T(sg_query_image_state(dst) == SG_RESOURCESTATE_VALID);
+    _sg_image_t* src_img = _sg_lookup_image(src.id);
+    ASSERT_TRUE(src_img != 0);
+    src_img->cmn.usage.copy_src = true;
+    reset_log_items();
+    sg_copy_image_to_image(&(sg_copy_image_to_image_desc){ .src.image = src, .dst.image = dst });
+    T_COPYIMG_ERRORS(SG_LOGITEM_VALIDATE_COPYIMAGETOIMAGE_MSAA);
+    // relaxed copies don't lift the MSAA restriction, and MSAA has no whole mip level rule
+    set_copy_image_to_image_relaxed_pixel_format(true);
+    reset_log_items();
+    sg_copy_image_to_image(&(sg_copy_image_to_image_desc){
+        .src.image = src,
+        .dst.image = dst,
+        .size = { .width = 8, .height = 8 },
+    });
+    T_COPYIMG_ERRORS(SG_LOGITEM_VALIDATE_COPYIMAGETOIMAGE_MSAA);
+    sg_shutdown();
+}
+
+// non-renderable formats (e.g. compressed) need relaxed copies
+UTEST(sokol_gfx, copy_image_to_image_validate_renderable) {
+    setup(&(sg_desc){0});
+    sg_image src = create_copy_image((sg_image_desc){ .width = 16, .height = 16, .pixel_format = SG_PIXELFORMAT_BC1_RGBA });
+    sg_image dst = create_copy_image((sg_image_desc){ .width = 16, .height = 16, .pixel_format = SG_PIXELFORMAT_BC1_RGBA });
+    T(sg_query_image_state(src) == SG_RESOURCESTATE_VALID);
+    T(sg_query_image_state(dst) == SG_RESOURCESTATE_VALID);
+    T(!sg_query_pixelformat(SG_PIXELFORMAT_BC1_RGBA).render);
+    reset_log_items();
+    sg_copy_image_to_image(&(sg_copy_image_to_image_desc){ .src.image = src, .dst.image = dst });
+    T_COPYIMG_ERRORS(SG_LOGITEM_VALIDATE_COPYIMAGETOIMAGE_RENDERABLE);
+    set_copy_image_to_image_relaxed_pixel_format(true);
+    reset_log_items();
+    sg_copy_image_to_image(&(sg_copy_image_to_image_desc){ .src.image = src, .dst.image = dst });
+    T(num_log_called == 0);
+    sg_shutdown();
+}
+
+UTEST(sokol_gfx, copy_image_to_image_validate_compressed_alignment) {
+    setup(&(sg_desc){0});
+    sg_image src = create_copy_image((sg_image_desc){ .width = 16, .height = 16, .pixel_format = SG_PIXELFORMAT_BC1_RGBA });
+    sg_image dst = create_copy_image((sg_image_desc){ .width = 16, .height = 16, .pixel_format = SG_PIXELFORMAT_BC1_RGBA });
+    T(sg_query_image_state(src) == SG_RESOURCESTATE_VALID);
+    T(sg_query_image_state(dst) == SG_RESOURCESTATE_VALID);
+    set_copy_image_to_image_relaxed_pixel_format(true);
+
+    // block aligned offsets and sizes
+    reset_log_items();
+    sg_copy_image_to_image(&(sg_copy_image_to_image_desc){
+        .src = { .image = src, .x = 4, .y = 8 },
+        .dst = { .image = dst, .x = 8, .y = 4 },
+        .size = { .width = 8, .height = 4 },
+    });
+    T(num_log_called == 0);
+
+    // offsets not block aligned
+    reset_log_items();
+    sg_copy_image_to_image(&(sg_copy_image_to_image_desc){
+        .src = { .image = src, .x = 2, .y = 2 },
+        .dst = { .image = dst, .x = 6, .y = 6 },
+        .size = { .width = 4, .height = 4 },
+    });
+    T_COPYIMG_ERRORS(
+        SG_LOGITEM_VALIDATE_COPYIMAGETOIMAGE_SRC_X_ALIGNMENT,
+        SG_LOGITEM_VALIDATE_COPYIMAGETOIMAGE_DST_X_ALIGNMENT,
+        SG_LOGITEM_VALIDATE_COPYIMAGETOIMAGE_SRC_Y_ALIGNMENT,
+        SG_LOGITEM_VALIDATE_COPYIMAGETOIMAGE_DST_Y_ALIGNMENT);
+
+    // size not a multiple of the block size
+    reset_log_items();
+    sg_copy_image_to_image(&(sg_copy_image_to_image_desc){
+        .src.image = src,
+        .dst.image = dst,
+        .size = { .width = 6, .height = 6 },
+    });
+    T_COPYIMG_ERRORS(
+        SG_LOGITEM_VALIDATE_COPYIMAGETOIMAGE_SRC_WIDTH_MULTIPLE,
+        SG_LOGITEM_VALIDATE_COPYIMAGETOIMAGE_SRC_HEIGHT_MULTIPLE,
+        SG_LOGITEM_VALIDATE_COPYIMAGETOIMAGE_DST_WIDTH_MULTIPLE,
+        SG_LOGITEM_VALIDATE_COPYIMAGETOIMAGE_DST_HEIGHT_MULTIPLE);
+    sg_shutdown();
+}
+
+// partial blocks are allowed when the copy region ends at the mip level edge
+UTEST(sokol_gfx, copy_image_to_image_compressed_small_mips) {
+    setup(&(sg_desc){0});
+    sg_image src = create_copy_image((sg_image_desc){ .width = 16, .height = 16, .num_mipmaps = 4, .pixel_format = SG_PIXELFORMAT_BC1_RGBA });
+    sg_image dst = create_copy_image((sg_image_desc){ .width = 16, .height = 16, .num_mipmaps = 4, .pixel_format = SG_PIXELFORMAT_BC1_RGBA });
+    T(sg_query_image_state(src) == SG_RESOURCESTATE_VALID);
+    T(sg_query_image_state(dst) == SG_RESOURCESTATE_VALID);
+    set_copy_image_to_image_relaxed_pixel_format(true);
+
+    // whole 2x2 mip 3 => 2x2 mip 3
+    reset_log_items();
+    sg_copy_image_to_image(&(sg_copy_image_to_image_desc){
+        .src = { .image = src, .mip_level = 3 },
+        .dst = { .image = dst, .mip_level = 3 },
+    });
+    T(num_log_called == 0);
+
+    // 2x2 mip 3 => mip 0 doesn't end at the dst mip level edge
+    reset_log_items();
+    sg_copy_image_to_image(&(sg_copy_image_to_image_desc){
+        .src = { .image = src, .mip_level = 3 },
+        .dst = { .image = dst, .mip_level = 0 },
+    });
+    T_COPYIMG_ERRORS(
+        SG_LOGITEM_VALIDATE_COPYIMAGETOIMAGE_DST_WIDTH_MULTIPLE,
+        SG_LOGITEM_VALIDATE_COPYIMAGETOIMAGE_DST_HEIGHT_MULTIPLE);
+    sg_shutdown();
+}
+
+UTEST(sokol_gfx, copy_image_to_image_depth) {
+    setup(&(sg_desc){0});
+    const sg_pixel_format fmts[2] = { SG_PIXELFORMAT_DEPTH, SG_PIXELFORMAT_DEPTH_STENCIL };
+    for (int i = 0; i < 2; i++) {
+        sg_image src = sg_make_image(&(sg_image_desc){
+            .usage = { .depth_stencil_attachment = true, .copy_src = true },
+            .width = 16,
+            .height = 16,
+            .num_mipmaps = 2,
+            .pixel_format = fmts[i],
+        });
+        sg_image dst_16 = sg_make_image(&(sg_image_desc){ .usage.copy_dst = true, .width = 16, .height = 16, .pixel_format = fmts[i] });
+        sg_image dst_8 = sg_make_image(&(sg_image_desc){ .usage.copy_dst = true, .width = 8, .height = 8, .pixel_format = fmts[i] });
+        sg_image dst_32 = sg_make_image(&(sg_image_desc){ .usage.copy_dst = true, .width = 32, .height = 32, .pixel_format = fmts[i] });
+        T(sg_query_image_state(src) == SG_RESOURCESTATE_VALID);
+        T(sg_query_image_state(dst_16) == SG_RESOURCESTATE_VALID);
+        T(sg_query_image_state(dst_8) == SG_RESOURCESTATE_VALID);
+        T(sg_query_image_state(dst_32) == SG_RESOURCESTATE_VALID);
+
+        // whole mip level ok
+        reset_log_items();
+        sg_copy_image_to_image(&(sg_copy_image_to_image_desc){ .src.image = src, .dst.image = dst_16 });
+        T(num_log_called == 0);
+        // src mip 1 => dst mip 0 with same size ok
+        sg_copy_image_to_image(&(sg_copy_image_to_image_desc){ .src = { .image = src, .mip_level = 1 }, .dst.image = dst_8 });
+        T(num_log_called == 0);
+
+        // sub-region
+        reset_log_items();
+        sg_copy_image_to_image(&(sg_copy_image_to_image_desc){
+            .src.image = src,
+            .dst.image = dst_16,
+            .size = { .width = 8, .height = 8 },
+        });
+        T_COPYIMG_ERRORS(SG_LOGITEM_VALIDATE_COPYIMAGETOIMAGE_WHOLE_MIPLEVEL);
+
+        // whole src mip level into a bigger dst mip level
+        reset_log_items();
+        sg_copy_image_to_image(&(sg_copy_image_to_image_desc){ .src.image = src, .dst.image = dst_32 });
+        T_COPYIMG_ERRORS(SG_LOGITEM_VALIDATE_COPYIMAGETOIMAGE_SRC_VS_DST_SIZE);
+    }
+    sg_shutdown();
+}
+
+UTEST(sokol_gfx, copy_image_to_image_validate_miplevel) {
+    setup(&(sg_desc){0});
+    sg_image src = create_copy_image((sg_image_desc){ .width = 16, .height = 16, .num_mipmaps = 2 });
+    sg_image dst = create_copy_image((sg_image_desc){ .width = 16, .height = 16, .num_mipmaps = 2 });
+    T(sg_query_image_state(src) == SG_RESOURCESTATE_VALID);
+    T(sg_query_image_state(dst) == SG_RESOURCESTATE_VALID);
+
+    // src mip 1 => dst mip 0 ok
+    reset_log_items();
+    sg_copy_image_to_image(&(sg_copy_image_to_image_desc){
+        .src = { .image = src, .mip_level = 1 },
+        .dst = { .image = dst, .x = 8, .y = 8 },
+    });
+    T(num_log_called == 0);
+
+    reset_log_items();
+    sg_copy_image_to_image(&(sg_copy_image_to_image_desc){
+        .src = { .image = src, .mip_level = 2 },
+        .dst.image = dst,
+        .size = { .width = 4, .height = 4 },
+    });
+    T_COPYIMG_ERRORS(SG_LOGITEM_VALIDATE_COPYIMAGETOIMAGE_SRC_MIPLEVEL);
+
+    reset_log_items();
+    sg_copy_image_to_image(&(sg_copy_image_to_image_desc){
+        .src.image = src,
+        .dst = { .image = dst, .mip_level = 2 },
+        .size = { .width = 4, .height = 4 },
+    });
+    T_COPYIMG_ERRORS(SG_LOGITEM_VALIDATE_COPYIMAGETOIMAGE_DST_MIPLEVEL);
+    sg_shutdown();
+}
+
+UTEST(sokol_gfx, copy_image_to_image_validate_size) {
+    setup(&(sg_desc){0});
+    sg_image img_8 = create_copy_image_2d(8, 8);
+    sg_image img_16 = create_copy_image_2d(16, 16);
+    sg_image img_16b = create_copy_image_2d(16, 16);
+    T(sg_query_image_state(img_8) == SG_RESOURCESTATE_VALID);
+    T(sg_query_image_state(img_16) == SG_RESOURCESTATE_VALID);
+    T(sg_query_image_state(img_16b) == SG_RESOURCESTATE_VALID);
+
+    // negative size
+    reset_log_items();
+    sg_copy_image_to_image(&(sg_copy_image_to_image_desc){
+        .src.image = img_16,
+        .dst.image = img_16b,
+        .size = { .width = -1, .height = -1, .num_slices = -1 },
+    });
+    T_COPYIMG_ERRORS(
+        SG_LOGITEM_VALIDATE_COPYIMAGETOIMAGE_SRC_WIDTH,
+        SG_LOGITEM_VALIDATE_COPYIMAGETOIMAGE_DST_WIDTH,
+        SG_LOGITEM_VALIDATE_COPYIMAGETOIMAGE_SRC_HEIGHT,
+        SG_LOGITEM_VALIDATE_COPYIMAGETOIMAGE_DST_HEIGHT,
+        SG_LOGITEM_VALIDATE_COPYIMAGETOIMAGE_SRC_NUMSLICES,
+        SG_LOGITEM_VALIDATE_COPYIMAGETOIMAGE_DST_NUMSLICES);
+
+    // default size (whole src mip) too big for dst
+    reset_log_items();
+    sg_copy_image_to_image(&(sg_copy_image_to_image_desc){ .src.image = img_16, .dst.image = img_8 });
+    T_COPYIMG_ERRORS(
+        SG_LOGITEM_VALIDATE_COPYIMAGETOIMAGE_DST_WIDTH,
+        SG_LOGITEM_VALIDATE_COPYIMAGETOIMAGE_DST_HEIGHT,
+        SG_LOGITEM_VALIDATE_COPYIMAGETOIMAGE_DST_WIDTH_OVERFLOW,
+        SG_LOGITEM_VALIDATE_COPYIMAGETOIMAGE_DST_HEIGHT_OVERFLOW);
+
+    // explicit size too big for src
+    reset_log_items();
+    sg_copy_image_to_image(&(sg_copy_image_to_image_desc){
+        .src.image = img_8,
+        .dst.image = img_16,
+        .size = { .width = 16, .height = 16 },
+    });
+    T_COPYIMG_ERRORS(
+        SG_LOGITEM_VALIDATE_COPYIMAGETOIMAGE_SRC_WIDTH,
+        SG_LOGITEM_VALIDATE_COPYIMAGETOIMAGE_SRC_HEIGHT,
+        SG_LOGITEM_VALIDATE_COPYIMAGETOIMAGE_SRC_WIDTH_OVERFLOW,
+        SG_LOGITEM_VALIDATE_COPYIMAGETOIMAGE_SRC_HEIGHT_OVERFLOW);
+    sg_shutdown();
+}
+
+UTEST(sokol_gfx, copy_image_to_image_validate_offsets) {
+    setup(&(sg_desc){0});
+    sg_image src = create_copy_image_2d(16, 16);
+    sg_image dst = create_copy_image_2d(16, 16);
+    T(sg_query_image_state(src) == SG_RESOURCESTATE_VALID);
+    T(sg_query_image_state(dst) == SG_RESOURCESTATE_VALID);
+
+    // src offset outside mip level
+    reset_log_items();
+    sg_copy_image_to_image(&(sg_copy_image_to_image_desc){
+        .src = { .image = src, .x = 16, .y = 16 },
+        .dst.image = dst,
+        .size = { .width = 1, .height = 1 },
+    });
+    T_COPYIMG_ERRORS(
+        SG_LOGITEM_VALIDATE_COPYIMAGETOIMAGE_SRC_X_RANGE,
+        SG_LOGITEM_VALIDATE_COPYIMAGETOIMAGE_SRC_Y_RANGE,
+        SG_LOGITEM_VALIDATE_COPYIMAGETOIMAGE_SRC_WIDTH_OVERFLOW,
+        SG_LOGITEM_VALIDATE_COPYIMAGETOIMAGE_SRC_HEIGHT_OVERFLOW);
+
+    // dst offset outside mip level
+    reset_log_items();
+    sg_copy_image_to_image(&(sg_copy_image_to_image_desc){
+        .src.image = src,
+        .dst = { .image = dst, .x = 16, .y = 16 },
+        .size = { .width = 1, .height = 1 },
+    });
+    T_COPYIMG_ERRORS(
+        SG_LOGITEM_VALIDATE_COPYIMAGETOIMAGE_DST_X_RANGE,
+        SG_LOGITEM_VALIDATE_COPYIMAGETOIMAGE_DST_Y_RANGE,
+        SG_LOGITEM_VALIDATE_COPYIMAGETOIMAGE_DST_WIDTH_OVERFLOW,
+        SG_LOGITEM_VALIDATE_COPYIMAGETOIMAGE_DST_HEIGHT_OVERFLOW);
+
+    // negative offsets
+    reset_log_items();
+    sg_copy_image_to_image(&(sg_copy_image_to_image_desc){
+        .src = { .image = src, .x = -1 },
+        .dst = { .image = dst, .y = -1 },
+        .size = { .width = 4, .height = 4 },
+    });
+    T_COPYIMG_ERRORS(
+        SG_LOGITEM_VALIDATE_COPYIMAGETOIMAGE_SRC_X_RANGE,
+        SG_LOGITEM_VALIDATE_COPYIMAGETOIMAGE_DST_Y_RANGE);
+
+    // region crosses mip level edge
+    reset_log_items();
+    sg_copy_image_to_image(&(sg_copy_image_to_image_desc){
+        .src = { .image = src, .x = 12 },
+        .dst = { .image = dst, .y = 10 },
+        .size = { .width = 8, .height = 8 },
+    });
+    T_COPYIMG_ERRORS(
+        SG_LOGITEM_VALIDATE_COPYIMAGETOIMAGE_SRC_WIDTH_OVERFLOW,
+        SG_LOGITEM_VALIDATE_COPYIMAGETOIMAGE_DST_HEIGHT_OVERFLOW);
+
+    // default size comes from src, and may not fit into dst
+    reset_log_items();
+    sg_copy_image_to_image(&(sg_copy_image_to_image_desc){
+        .src = { .image = src, .x = 12 },
+        .dst = { .image = dst, .x = 14 },
+    });
+    T_COPYIMG_ERRORS(SG_LOGITEM_VALIDATE_COPYIMAGETOIMAGE_DST_WIDTH_OVERFLOW);
+    sg_shutdown();
+}
+
+UTEST(sokol_gfx, copy_image_to_image_validate_array_slices) {
+    setup(&(sg_desc){0});
+    sg_image src = create_copy_image((sg_image_desc){ .type = SG_IMAGETYPE_ARRAY, .width = 8, .height = 8, .num_slices = 4 });
+    sg_image dst = create_copy_image((sg_image_desc){ .type = SG_IMAGETYPE_ARRAY, .width = 8, .height = 8, .num_slices = 2 });
+    T(sg_query_image_state(src) == SG_RESOURCESTATE_VALID);
+    T(sg_query_image_state(dst) == SG_RESOURCESTATE_VALID);
+
+    // src slices 2..3 => dst slices 0..1 ok
+    reset_log_items();
+    sg_copy_image_to_image(&(sg_copy_image_to_image_desc){
+        .src = { .image = src, .slice = 2 },
+        .dst = { .image = dst, .slice = 0 },
+    });
+    T(num_log_called == 0);
+
+    // default num_slices (all 4 src slices) too big for dst
+    reset_log_items();
+    sg_copy_image_to_image(&(sg_copy_image_to_image_desc){ .src.image = src, .dst.image = dst });
+    T_COPYIMG_ERRORS(
+        SG_LOGITEM_VALIDATE_COPYIMAGETOIMAGE_DST_NUMSLICES,
+        SG_LOGITEM_VALIDATE_COPYIMAGETOIMAGE_DST_NUMSLICES_OVERFLOW);
+
+    // src slice out of range
+    reset_log_items();
+    sg_copy_image_to_image(&(sg_copy_image_to_image_desc){
+        .src = { .image = src, .slice = 4 },
+        .dst.image = dst,
+        .size.num_slices = 1,
+    });
+    T_COPYIMG_ERRORS(
+        SG_LOGITEM_VALIDATE_COPYIMAGETOIMAGE_SRC_SLICE_RANGE,
+        SG_LOGITEM_VALIDATE_COPYIMAGETOIMAGE_SRC_NUMSLICES_OVERFLOW);
+
+    // negative slices
+    reset_log_items();
+    sg_copy_image_to_image(&(sg_copy_image_to_image_desc){
+        .src = { .image = src, .slice = -1 },
+        .dst = { .image = dst, .slice = -1 },
+        .size.num_slices = 1,
+    });
+    T_COPYIMG_ERRORS(
+        SG_LOGITEM_VALIDATE_COPYIMAGETOIMAGE_SRC_SLICE_RANGE,
+        SG_LOGITEM_VALIDATE_COPYIMAGETOIMAGE_DST_SLICE_RANGE);
+
+    // dst slice range overflow
+    reset_log_items();
+    sg_copy_image_to_image(&(sg_copy_image_to_image_desc){
+        .src.image = src,
+        .dst = { .image = dst, .slice = 1 },
+        .size.num_slices = 2,
+    });
+    T_COPYIMG_ERRORS(SG_LOGITEM_VALIDATE_COPYIMAGETOIMAGE_DST_NUMSLICES_OVERFLOW);
+    sg_shutdown();
+}
+
+// the depth of 3D images shrinks per mip level
+UTEST(sokol_gfx, copy_image_to_image_validate_3d_slices) {
+    setup(&(sg_desc){0});
+    sg_image src = create_copy_image((sg_image_desc){ .type = SG_IMAGETYPE_3D, .width = 8, .height = 8, .num_slices = 8, .num_mipmaps = 2 });
+    sg_image dst = create_copy_image((sg_image_desc){ .type = SG_IMAGETYPE_3D, .width = 8, .height = 8, .num_slices = 8, .num_mipmaps = 2 });
+    T(sg_query_image_state(src) == SG_RESOURCESTATE_VALID);
+    T(sg_query_image_state(dst) == SG_RESOURCESTATE_VALID);
+
+    // whole 4x4x4 src mip 1 => dst mip 0
+    reset_log_items();
+    sg_copy_image_to_image(&(sg_copy_image_to_image_desc){
+        .src = { .image = src, .mip_level = 1 },
+        .dst = { .image = dst, .x = 4, .y = 4, .slice = 4 },
+    });
+    T(num_log_called == 0);
+
+    // src mip 1 only has 4 slices
+    reset_log_items();
+    sg_copy_image_to_image(&(sg_copy_image_to_image_desc){
+        .src = { .image = src, .mip_level = 1, .slice = 4 },
+        .dst.image = dst,
+        .size.num_slices = 1,
+    });
+    T_COPYIMG_ERRORS(
+        SG_LOGITEM_VALIDATE_COPYIMAGETOIMAGE_SRC_SLICE_RANGE,
+        SG_LOGITEM_VALIDATE_COPYIMAGETOIMAGE_SRC_NUMSLICES_OVERFLOW);
+
+    // dst mip 1 only has 4 slices
+    reset_log_items();
+    sg_copy_image_to_image(&(sg_copy_image_to_image_desc){
+        .src.image = src,
+        .dst = { .image = dst, .mip_level = 1, .slice = 3 },
+        .size = { .width = 4, .height = 4, .num_slices = 2 },
+    });
+    T_COPYIMG_ERRORS(SG_LOGITEM_VALIDATE_COPYIMAGETOIMAGE_DST_NUMSLICES_OVERFLOW);
+
+    // default num_slices (8) too big for dst mip 1
+    reset_log_items();
+    sg_copy_image_to_image(&(sg_copy_image_to_image_desc){
+        .src.image = src,
+        .dst = { .image = dst, .mip_level = 1 },
+        .size = { .width = 4, .height = 4 },
+    });
+    T_COPYIMG_ERRORS(
+        SG_LOGITEM_VALIDATE_COPYIMAGETOIMAGE_DST_NUMSLICES,
+        SG_LOGITEM_VALIDATE_COPYIMAGETOIMAGE_DST_NUMSLICES_OVERFLOW);
+    sg_shutdown();
+}
+
+UTEST(sokol_gfx, copy_image_to_image_stats) {
+    setup(&(sg_desc){0});
+    sg_image src = create_copy_image_2d(16, 16);
+    sg_image dst = create_copy_image_2d(16, 16);
+    sg_image src_arr = create_copy_image((sg_image_desc){ .type = SG_IMAGETYPE_ARRAY, .width = 8, .height = 8, .num_slices = 4 });
+    sg_image dst_arr = create_copy_image((sg_image_desc){ .type = SG_IMAGETYPE_ARRAY, .width = 8, .height = 8, .num_slices = 4 });
+    sg_image src_bc1 = create_copy_image((sg_image_desc){ .width = 8, .height = 8, .pixel_format = SG_PIXELFORMAT_BC1_RGBA });
+    sg_image dst_bc1 = create_copy_image((sg_image_desc){ .width = 8, .height = 8, .pixel_format = SG_PIXELFORMAT_BC1_RGBA });
+    set_copy_image_to_image_relaxed_pixel_format(true);
+    sg_enable_stats();
+
+    // whole image
+    sg_copy_image_to_image(&(sg_copy_image_to_image_desc){ .src.image = src, .dst.image = dst });
+    T(num_log_called == 0);
+    sg_stats stats = sg_query_stats();
+    T(stats.cur_frame.num_copy_image_to_image == 1);
+    T(stats.cur_frame.size_copy_image_to_image == 1024);
+
+    // 4x2 sub-region
+    sg_copy_image_to_image(&(sg_copy_image_to_image_desc){
+        .src = { .image = src, .x = 2, .y = 4 },
+        .dst = { .image = dst, .x = 8, .y = 8 },
+        .size = { .width = 4, .height = 2 },
+    });
+    T(num_log_called == 0);
+    stats = sg_query_stats();
+    T(stats.cur_frame.num_copy_image_to_image == 2);
+    T(stats.cur_frame.size_copy_image_to_image == 1024 + 32);
+
+    // 3 array slices
+    sg_copy_image_to_image(&(sg_copy_image_to_image_desc){
+        .src = { .image = src_arr, .slice = 1 },
+        .dst.image = dst_arr,
+    });
+    T(num_log_called == 0);
+    stats = sg_query_stats();
+    T(stats.cur_frame.num_copy_image_to_image == 3);
+    T(stats.cur_frame.size_copy_image_to_image == 1024 + 32 + 768);
+
+    // 8x8 BC1 is 2x2 blocks of 8 bytes
+    sg_copy_image_to_image(&(sg_copy_image_to_image_desc){ .src.image = src_bc1, .dst.image = dst_bc1 });
+    T(num_log_called == 0);
+    stats = sg_query_stats();
+    T(stats.cur_frame.num_copy_image_to_image == 4);
+    T(stats.cur_frame.size_copy_image_to_image == 1024 + 32 + 768 + 32);
+
+    // a copy rejected by validation is counted, but doesn't add to the copied size
+    sg_copy_image_to_image(&(sg_copy_image_to_image_desc){ .src.image = src, .dst.image = src });
+    T_COPYIMG_ERRORS(SG_LOGITEM_VALIDATE_COPYIMAGETOIMAGE_SRC_VS_DST_IMAGE);
+    stats = sg_query_stats();
+    T(stats.cur_frame.num_copy_image_to_image == 5);
+    T(stats.cur_frame.size_copy_image_to_image == 1024 + 32 + 768 + 32);
+    sg_shutdown();
+}
+
+// copy resources must be in VALID state, this is checked outside the validation layer,
+// and before the copy desc defaults are resolved (which require a valid image)
+static void test_copy_image_to_image_resource_state(int* utest_result) {
+    sg_image src = create_copy_image_2d(16, 16);
+    sg_image dst = create_copy_image_2d(16, 16);
+    sg_image alloc_img = sg_alloc_image();
+    sg_image failed_img = sg_alloc_image();
+    sg_fail_image(failed_img);
+    T(sg_query_image_state(src) == SG_RESOURCESTATE_VALID);
+    T(sg_query_image_state(dst) == SG_RESOURCESTATE_VALID);
+    T(sg_query_image_state(alloc_img) == SG_RESOURCESTATE_ALLOC);
+    T(sg_query_image_state(failed_img) == SG_RESOURCESTATE_FAILED);
+    reset_log_items();
+
+    sg_copy_image_to_image(&(sg_copy_image_to_image_desc){ .src.image = alloc_img, .dst.image = dst });
+    T(log_items[0] == SG_LOGITEM_COPY_IMAGE_TO_IMAGE_SRC_VALID);
+    T(num_log_called == 1);
+    reset_log_items();
+    sg_copy_image_to_image(&(sg_copy_image_to_image_desc){ .src.image = failed_img, .dst.image = dst });
+    T(log_items[0] == SG_LOGITEM_COPY_IMAGE_TO_IMAGE_SRC_VALID);
+    T(num_log_called == 1);
+    reset_log_items();
+    sg_copy_image_to_image(&(sg_copy_image_to_image_desc){ .src.image = src, .dst.image = alloc_img });
+    T(log_items[0] == SG_LOGITEM_COPY_IMAGE_TO_IMAGE_DST_VALID);
+    T(num_log_called == 1);
+    reset_log_items();
+    sg_copy_image_to_image(&(sg_copy_image_to_image_desc){ .src.image = src, .dst.image = failed_img });
+    T(log_items[0] == SG_LOGITEM_COPY_IMAGE_TO_IMAGE_DST_VALID);
+    T(num_log_called == 1);
+    reset_log_items();
+    // only the first error is reported
+    sg_copy_image_to_image(&(sg_copy_image_to_image_desc){ .src.image = alloc_img, .dst.image = failed_img });
+    T(log_items[0] == SG_LOGITEM_COPY_IMAGE_TO_IMAGE_SRC_VALID);
+    T(num_log_called == 1);
+    reset_log_items();
+    // a rejected copy is counted, but doesn't add to the copied size
+    sg_enable_stats();
+    const sg_frame_stats stats_before = sg_query_stats().cur_frame;
+    sg_copy_image_to_image(&(sg_copy_image_to_image_desc){ .src.image = src, .dst.image = failed_img });
+    T(num_log_called == 1);
+    const sg_frame_stats stats_after = sg_query_stats().cur_frame;
+    T(stats_after.num_copy_image_to_image == (stats_before.num_copy_image_to_image + 1));
+    T(stats_after.size_copy_image_to_image == stats_before.size_copy_image_to_image);
+}
+
+UTEST(sokol_gfx, copy_image_to_image_resource_state) {
+    setup(&(sg_desc){0});
+    test_copy_image_to_image_resource_state(utest_result);
+    sg_shutdown();
+}
+
+// ...and the same must happen with validation disabled
+UTEST(sokol_gfx, copy_image_to_image_resource_state_no_validation) {
+    setup(&(sg_desc){ .disable_validation = true });
+    test_copy_image_to_image_resource_state(utest_result);
+    sg_shutdown();
+}
+
+// destroyed resources are reported as errors outside the validation layer
+UTEST(sokol_gfx, copy_image_to_image_resource_alive) {
+    setup(&(sg_desc){0});
+    sg_image src = create_copy_image_2d(16, 16);
+    sg_image dst = create_copy_image_2d(16, 16);
+    sg_image dead_img = create_copy_image_2d(16, 16);
+    sg_destroy_image(dead_img);
+    T(sg_query_image_state(src) == SG_RESOURCESTATE_VALID);
+    T(sg_query_image_state(dst) == SG_RESOURCESTATE_VALID);
+    T(sg_query_image_state(dead_img) == SG_RESOURCESTATE_INVALID);
+    reset_log_items();
+    sg_copy_image_to_image(&(sg_copy_image_to_image_desc){ .src.image = dead_img, .dst.image = dst });
+    T(log_items[0] == SG_LOGITEM_COPY_IMAGE_TO_IMAGE_SRC_ALIVE);
+    T(num_log_called == 1);
+    reset_log_items();
+    sg_copy_image_to_image(&(sg_copy_image_to_image_desc){ .src.image = src, .dst.image = dead_img });
+    T(log_items[0] == SG_LOGITEM_COPY_IMAGE_TO_IMAGE_DST_ALIVE);
+    T(num_log_called == 1);
+    sg_shutdown();
+}
+
+typedef struct {
+    int num_called;
+    sg_copy_image_to_image_desc desc;
+    void* user_data;
+} copy_image_to_image_trace_t;
+
+static void trace_copy_image_to_image(const sg_copy_image_to_image_desc* desc, void* user_data) {
+    copy_image_to_image_trace_t* trace = (copy_image_to_image_trace_t*)user_data;
+    trace->num_called++;
+    trace->desc = *desc;
+    trace->user_data = user_data;
+}
+
+// the trace hook gets the desc as passed in (without defaults), also for rejected copies
+UTEST(sokol_gfx, copy_image_to_image_trace_hook) {
+    setup(&(sg_desc){0});
+    copy_image_to_image_trace_t trace = {0};
+    sg_install_trace_hooks(&(sg_trace_hooks){
+        .user_data = &trace,
+        .copy_image_to_image = trace_copy_image_to_image,
+    });
+    sg_image src = create_copy_image_2d(16, 16);
+    sg_image dst = create_copy_image_2d(16, 16);
+    sg_image dead_img = create_copy_image_2d(16, 16);
+    sg_destroy_image(dead_img);
+    reset_log_items();
+    sg_copy_image_to_image(&(sg_copy_image_to_image_desc){
+        .src = { .image = src, .x = 4 },
+        .dst = { .image = dst, .x = 4 },
+    });
+    T(num_log_called == 0);
+    T(trace.num_called == 1);
+    T(trace.user_data == &trace);
+    T(trace.desc.src.image.id == src.id);
+    T(trace.desc.src.x == 4);
+    T(trace.desc.dst.image.id == dst.id);
+    T(trace.desc.dst.x == 4);
+    T(trace.desc.size.width == 0);
+    T(trace.desc.size.height == 0);
+    T(trace.desc.size.num_slices == 0);
+    // rejected by validation
+    sg_copy_image_to_image(&(sg_copy_image_to_image_desc){ .src.image = src, .dst.image = src });
+    T(num_log_called == 2);
+    T(trace.num_called == 2);
+    T(trace.desc.dst.image.id == src.id);
+    // not called when a resource is not alive
+    reset_log_items();
+    sg_copy_image_to_image(&(sg_copy_image_to_image_desc){ .src.image = dead_img, .dst.image = dst });
+    T(num_log_called == 1);
+    T(trace.num_called == 2);
+    sg_shutdown();
+}
+
+// sg_write_image_transient() is not allowed after the image was used as copy source in the same frame
+UTEST(sokol_gfx, write_image_transient_after_copy_to_image) {
+    setup(&(sg_desc){0});
+    sg_image src = sg_make_image(&(sg_image_desc){
+        .usage = { .write_transient = true, .copy_src = true },
+        .width = 8,
+        .height = 8,
+        .pixel_format = SG_PIXELFORMAT_RGBA8,
+    });
+    sg_image dst = create_copy_dst_image(8, 8);
+    T(sg_query_image_state(src) == SG_RESOURCESTATE_VALID);
+    T(sg_query_image_state(dst) == SG_RESOURCESTATE_VALID);
+    const uint32_t pixels[8*8] = {0};
+    const sg_write_image_desc wr = { .src.data = SG_RANGE(pixels), .dst.image = src };
+    for (int frame = 0; frame < 2; frame++) {
+        reset_log_items();
+        sg_write_image_transient(&wr);
+        sg_write_image_transient(&wr);
+        // multiple copies are ok
+        sg_copy_image_to_image(&(sg_copy_image_to_image_desc){ .src.image = src, .dst.image = dst });
+        sg_copy_image_to_image(&(sg_copy_image_to_image_desc){ .src.image = src, .dst.image = dst });
+        T(num_log_called == 0);
+        // a write after the first copy is an error
+        sg_write_image_transient(&wr);
+        T(log_items[0] == SG_LOGITEM_VALIDATE_WRITEIMAGETRANSIENT_WRITE_BEFORE_COPY);
+        T(log_items[1] == SG_LOGITEM_VALIDATION_FAILED);
+        T(num_log_called == 2);
+        sg_commit();
+    }
     sg_shutdown();
 }
 
@@ -2896,16 +3854,32 @@ UTEST(sokol_gfx, make_buffer_usage_write_unsealed_expect_no_data) {
     sg_shutdown();
 }
 
-UTEST(sokol_gfx, make_buffer_usage_copy_dst_expect_no_data) {
+// copy_dst buffers can have initial data
+UTEST(sokol_gfx, make_buffer_usage_copy_dst_with_initial_data_ok) {
     setup(&(sg_desc){0});
     const uint32_t data[16] = {0};
     sg_buffer buf = sg_make_buffer(&(sg_buffer_desc){
         .usage.copy_dst = true,
         .data = SG_RANGE(data),
     });
-    T(sg_query_buffer_state(buf) == SG_RESOURCESTATE_FAILED);
-    T(log_items[0] == SG_LOGITEM_VALIDATE_BUFFERDESC_COPYDST_VS_INITIALDATA);
-    T(log_items[1] == SG_LOGITEM_VALIDATION_FAILED);
+    T(sg_query_buffer_state(buf) == SG_RESOURCESTATE_VALID);
+    T(num_log_called == 0);
+    sg_shutdown();
+}
+
+// copy_dst buffers can be written while unsealed
+UTEST(sokol_gfx, make_buffer_usage_write_unsealed_copy_dst_ok) {
+    setup(&(sg_desc){0});
+    const uint32_t data[16] = {0};
+    sg_buffer buf = sg_make_buffer(&(sg_buffer_desc){
+        .usage = { .write_unsealed = true, .copy_dst = true },
+        .size = sizeof(data),
+    });
+    T(sg_query_buffer_state(buf) == SG_RESOURCESTATE_UNSEALED);
+    sg_write_buffer_unsealed(&(sg_write_buffer_desc){ .src.data = SG_RANGE(data), .dst.buffer = buf });
+    sg_seal_buffer(buf);
+    T(sg_query_buffer_state(buf) == SG_RESOURCESTATE_VALID);
+    T(num_log_called == 0);
     sg_shutdown();
 }
 
@@ -2921,8 +3895,7 @@ UTEST(sokol_gfx, make_buffer_usage_staging_validation) {
     T(log_items[1] == SG_LOGITEM_VALIDATE_BUFFERDESC_STAGING_VS_COPYDST);
     T(log_items[2] == SG_LOGITEM_VALIDATE_BUFFERDESC_STAGING_COPYSRC);
     T(log_items[3] == SG_LOGITEM_VALIDATE_BUFFERDESC_STAGING_VS_INITIALDATA);
-    T(log_items[4] == SG_LOGITEM_VALIDATE_BUFFERDESC_COPYDST_VS_INITIALDATA);
-    T(log_items[5] == SG_LOGITEM_VALIDATION_FAILED);
+    T(log_items[4] == SG_LOGITEM_VALIDATION_FAILED);
     sg_shutdown();
 }
 
@@ -2983,6 +3956,53 @@ UTEST(sokol_gfx, make_buffer_storage_no_data_ok) {
     sg_shutdown();
 }
 
+// storage buffers can have initial data
+UTEST(sokol_gfx, make_buffer_storage_with_initial_data) {
+    setup(&(sg_desc){0});
+    _sg.features.compute = true;
+    const uint32_t data[16] = {0};
+    sg_buffer buf = sg_make_buffer(&(sg_buffer_desc){
+        .usage.storage_buffer = true,
+        .data = SG_RANGE(data),
+    });
+    T(sg_query_buffer_state(buf) == SG_RESOURCESTATE_VALID);
+    T(num_log_called == 0);
+    sg_shutdown();
+}
+
+// storage buffers can be written while unsealed
+UTEST(sokol_gfx, make_buffer_storage_write_unsealed) {
+    setup(&(sg_desc){0});
+    _sg.features.compute = true;
+    const uint32_t data[16] = {0};
+    sg_buffer buf = sg_make_buffer(&(sg_buffer_desc){
+        .usage = { .storage_buffer = true, .write_unsealed = true },
+        .size = sizeof(data),
+    });
+    T(sg_query_buffer_state(buf) == SG_RESOURCESTATE_UNSEALED);
+    sg_write_buffer_unsealed(&(sg_write_buffer_desc){ .src.data = SG_RANGE(data), .dst.buffer = buf });
+    sg_seal_buffer(buf);
+    T(sg_query_buffer_state(buf) == SG_RESOURCESTATE_VALID);
+    T(num_log_called == 0);
+    sg_shutdown();
+}
+
+// the write_unsealed vs initial data rule also applies to storage buffers
+UTEST(sokol_gfx, make_buffer_storage_write_unsealed_expect_no_data) {
+    setup(&(sg_desc){0});
+    _sg.features.compute = true;
+    const uint32_t data[16] = {0};
+    sg_buffer buf = sg_make_buffer(&(sg_buffer_desc){
+        .usage = { .storage_buffer = true, .write_unsealed = true },
+        .data = SG_RANGE(data),
+    });
+    T(sg_query_buffer_state(buf) == SG_RESOURCESTATE_FAILED);
+    T(log_items[0] == SG_LOGITEM_VALIDATE_BUFFERDESC_WRITEUNSEALED_VS_INITIALDATA);
+    T(log_items[1] == SG_LOGITEM_VALIDATION_FAILED);
+    T(num_log_called == 2);
+    sg_shutdown();
+}
+
 UTEST(sokol_gfx, make_buffer_storagebuffer_not_supported_and_size) {
     setup(&(sg_desc){0});
     const uint8_t data[10] = {0};
@@ -2997,6 +4017,98 @@ UTEST(sokol_gfx, make_buffer_storagebuffer_not_supported_and_size) {
     sg_shutdown();
 }
 
+// indirect buffers with initial data, usage.vertex_buffer must not be set by default
+UTEST(sokol_gfx, make_buffer_indirect_with_data_ok) {
+    setup(&(sg_desc){0});
+    _sg.features.compute = true;
+    const uint32_t args[4] = { 3, 1, 0, 0 };
+    sg_buffer buf = sg_make_buffer(&(sg_buffer_desc){
+        .usage.indirect_buffer = true,
+        .data = SG_RANGE(args),
+    });
+    T(sg_query_buffer_state(buf) == SG_RESOURCESTATE_VALID);
+    const sg_buffer_usage usage = sg_query_buffer_usage(buf);
+    T(usage.indirect_buffer);
+    T(!usage.vertex_buffer);
+    T(!usage.index_buffer);
+    T(!usage.storage_buffer);
+    T(num_log_called == 0);
+    sg_shutdown();
+}
+
+// indirect buffers can be combined with other buffer types
+UTEST(sokol_gfx, make_buffer_indirect_combined_usage_ok) {
+    setup(&(sg_desc){0});
+    _sg.features.compute = true;
+    const uint32_t args[8] = {0};
+    sg_buffer buf = sg_make_buffer(&(sg_buffer_desc){
+        .usage = { .indirect_buffer = true, .vertex_buffer = true, .index_buffer = true },
+        .data = SG_RANGE(args),
+    });
+    T(sg_query_buffer_state(buf) == SG_RESOURCESTATE_VALID);
+    T(sg_query_buffer_usage(buf).indirect_buffer);
+    T(sg_query_buffer_usage(buf).vertex_buffer);
+    T(sg_query_buffer_usage(buf).index_buffer);
+    T(num_log_called == 0);
+    sg_shutdown();
+}
+
+// indirect + storage buffers can be initialized by compute shaders, so they don't need data
+UTEST(sokol_gfx, make_buffer_indirect_storage_no_data_ok) {
+    setup(&(sg_desc){0});
+    _sg.features.compute = true;
+    sg_buffer buf = sg_make_buffer(&(sg_buffer_desc){
+        .usage = { .indirect_buffer = true, .storage_buffer = true },
+        .size = 64,
+    });
+    T(sg_query_buffer_state(buf) == SG_RESOURCESTATE_VALID);
+    T(num_log_called == 0);
+    sg_shutdown();
+}
+
+// a writable indirect buffer doesn't need data
+UTEST(sokol_gfx, make_buffer_indirect_copy_dst_no_data_ok) {
+    setup(&(sg_desc){0});
+    _sg.features.compute = true;
+    sg_buffer buf = sg_make_buffer(&(sg_buffer_desc){
+        .usage = { .indirect_buffer = true, .copy_dst = true },
+        .size = 64,
+    });
+    T(sg_query_buffer_state(buf) == SG_RESOURCESTATE_VALID);
+    T(num_log_called == 0);
+    sg_shutdown();
+}
+
+// an indirect-only buffer without data can't be initialized
+UTEST(sokol_gfx, make_buffer_indirect_no_data_expect_data) {
+    setup(&(sg_desc){0});
+    _sg.features.compute = true;
+    sg_buffer buf = sg_make_buffer(&(sg_buffer_desc){
+        .usage.indirect_buffer = true,
+        .size = 64,
+    });
+    T(sg_query_buffer_state(buf) == SG_RESOURCESTATE_FAILED);
+    T(log_items[0] == SG_LOGITEM_VALIDATE_BUFFERDESC_EXPECT_DATA);
+    T(log_items[1] == SG_LOGITEM_VALIDATION_FAILED);
+    T(num_log_called == 2);
+    sg_shutdown();
+}
+
+UTEST(sokol_gfx, make_buffer_indirectbuffer_not_supported_and_size) {
+    setup(&(sg_desc){0});
+    const uint8_t data[10] = {0};
+    sg_buffer buf = sg_make_buffer(&(sg_buffer_desc){
+        .usage.indirect_buffer = true,
+        .data = SG_RANGE(data),
+    });
+    T(sg_query_buffer_state(buf) == SG_RESOURCESTATE_FAILED);
+    T(log_items[0] == SG_LOGITEM_VALIDATE_BUFFERDESC_INDIRECTBUFFER_SUPPORTED);
+    T(log_items[1] == SG_LOGITEM_VALIDATE_BUFFERDESC_INDIRECTBUFFER_SIZE_MULTIPLE_4);
+    T(log_items[2] == SG_LOGITEM_VALIDATION_FAILED);
+    T(num_log_called == 3);
+    sg_shutdown();
+}
+
 UTEST(sokol_gfx, make_image_validate_start_canary) {
     setup(&(sg_desc){0});
     const uint32_t pixels[8][8] = {0};
@@ -3004,7 +4116,7 @@ UTEST(sokol_gfx, make_image_validate_start_canary) {
         ._start_canary = 1234,
         .width = 8,
         .height = 8,
-        .data.mip_levels[0] = SG_RANGE(pixels),
+        .data = SG_RANGE(pixels),
     });
     T(sg_query_image_state(img) == SG_RESOURCESTATE_FAILED);
     T(log_items[0] == SG_LOGITEM_VALIDATE_IMAGEDESC_CANARY);
@@ -3018,7 +4130,7 @@ UTEST(sokol_gfx, make_image_validate_end_canary) {
     sg_image img = sg_make_image(&(sg_image_desc){
         .width = 8,
         .height = 8,
-        .data.mip_levels[0] = SG_RANGE(pixels),
+        .data = SG_RANGE(pixels),
         ._end_canary = 1234,
     });
     T(sg_query_image_state(img) == SG_RESOURCESTATE_FAILED);
@@ -3033,13 +4145,14 @@ UTEST(sokol_gfx, make_image_zero_width_height) {
     sg_image img = sg_make_image(&(sg_image_desc){
         .width = 0,
         .height = 0,
-        .data.mip_levels[0] = SG_RANGE(pixels),
+        .data = SG_RANGE(pixels),
     });
     T(sg_query_image_state(img) == SG_RESOURCESTATE_FAILED);
+    // NOTE: DATA_SIZE is skipped for invalid dimensions
     T(log_items[0] == SG_LOGITEM_VALIDATE_IMAGEDESC_WIDTH);
     T(log_items[1] == SG_LOGITEM_VALIDATE_IMAGEDESC_HEIGHT);
-    T(log_items[2] == SG_LOGITEM_VALIDATE_IMAGEDATA_DATA_SIZE);
-    T(log_items[3] == SG_LOGITEM_VALIDATION_FAILED);
+    T(log_items[2] == SG_LOGITEM_VALIDATION_FAILED);
+    T(num_log_called == 3);
     sg_shutdown();
 }
 
@@ -3050,7 +4163,7 @@ UTEST(sokol_gfx, make_image_validate_msaa_no_rt) {
         .width = 8,
         .height = 8,
         .sample_count = 4,
-        .data.mip_levels[0] = SG_RANGE(pixels),
+        .data = SG_RANGE(pixels),
     });
     T(sg_query_image_state(img) == SG_RESOURCESTATE_FAILED);
     T(log_items[0] == SG_LOGITEM_VALIDATE_IMAGEDESC_MSAA_BUT_NO_ATTACHMENT);
@@ -3100,12 +4213,152 @@ UTEST(sokol_gfx, make_image_validate_depth_3d_image_with_depth_format) {
         .pixel_format = SG_PIXELFORMAT_DEPTH,
     });
     T(sg_query_image_state(img) == SG_RESOURCESTATE_FAILED);
-    T(log_items[0] == SG_LOGITEM_VALIDATE_IMAGEDESC_DEPTH_3D_IMAGE);
+    T(log_items[0] == SG_LOGITEM_VALIDATE_IMAGEDESC_DEPTHFORMAT_3D_IMAGE);
     T(log_items[1] == SG_LOGITEM_VALIDATION_FAILED);
     sg_shutdown();
 }
 
-UTEST(sokol_gfx, make_image_validate_rt_immutable) {
+UTEST(sokol_gfx, make_image_validate_copy_dst_depth_3d_image) {
+    setup(&(sg_desc){0});
+    sg_image img = sg_make_image(&(sg_image_desc){
+        .usage.copy_dst = true,
+        .type = SG_IMAGETYPE_3D,
+        .width = 8,
+        .height = 8,
+        .num_slices = 8,
+        .pixel_format = SG_PIXELFORMAT_DEPTH,
+    });
+    T(sg_query_image_state(img) == SG_RESOURCESTATE_FAILED);
+    T(log_items[0] == SG_LOGITEM_VALIDATE_IMAGEDESC_DEPTHFORMAT_3D_IMAGE);
+    T(log_items[1] == SG_LOGITEM_VALIDATION_FAILED);
+    sg_shutdown();
+}
+
+UTEST(sokol_gfx, make_image_depth_format_copy_dst_ok) {
+    setup(&(sg_desc){0});
+    sg_image img0 = sg_make_image(&(sg_image_desc){
+        .usage.copy_dst = true,
+        .width = 8,
+        .height = 8,
+        .pixel_format = SG_PIXELFORMAT_DEPTH,
+    });
+    sg_image img1 = sg_make_image(&(sg_image_desc){
+        .usage.copy_dst = true,
+        .width = 8,
+        .height = 8,
+        .pixel_format = SG_PIXELFORMAT_DEPTH_STENCIL,
+    });
+    T(sg_query_image_state(img0) == SG_RESOURCESTATE_VALID);
+    T(sg_query_image_state(img1) == SG_RESOURCESTATE_VALID);
+    T(num_log_called == 0);
+    sg_shutdown();
+}
+
+UTEST(sokol_gfx, make_image_validate_depth_format_vs_initial_data) {
+    setup(&(sg_desc){0});
+    const uint32_t pixels[8][8] = {0};
+    sg_image img = sg_make_image(&(sg_image_desc){
+        .usage.copy_dst = true,
+        .width = 8,
+        .height = 8,
+        .pixel_format = SG_PIXELFORMAT_DEPTH,
+        .data = SG_RANGE(pixels),
+    });
+    T(sg_query_image_state(img) == SG_RESOURCESTATE_FAILED);
+    T(log_items[0] == SG_LOGITEM_VALIDATE_IMAGEDESC_DEPTHFORMAT_VS_INITIALDATA);
+    T(log_items[1] == SG_LOGITEM_VALIDATION_FAILED);
+    T(num_log_called == 2);
+    sg_shutdown();
+}
+
+UTEST(sokol_gfx, make_image_validate_depth_format_vs_write_unsealed) {
+    setup(&(sg_desc){0});
+    sg_image img = sg_make_image(&(sg_image_desc){
+        .usage = {
+            .write_unsealed = true,
+            .copy_dst = true,
+        },
+        .width = 8,
+        .height = 8,
+        .pixel_format = SG_PIXELFORMAT_DEPTH,
+    });
+    T(sg_query_image_state(img) == SG_RESOURCESTATE_FAILED);
+    T(log_items[0] == SG_LOGITEM_VALIDATE_IMAGEDESC_DEPTHFORMAT_VS_WRITEUNSEALED);
+    T(log_items[1] == SG_LOGITEM_VALIDATION_FAILED);
+    T(num_log_called == 2);
+    sg_shutdown();
+}
+
+UTEST(sokol_gfx, make_image_validate_depth_format_attachment_or_copy_dst) {
+    setup(&(sg_desc){0});
+    sg_image img = sg_make_image(&(sg_image_desc){
+        .width = 8,
+        .height = 8,
+        .pixel_format = SG_PIXELFORMAT_DEPTH,
+    });
+    T(sg_query_image_state(img) == SG_RESOURCESTATE_FAILED);
+    T(log_items[0] == SG_LOGITEM_VALIDATE_IMAGEDESC_DEPTHFORMAT_ATTACHMENT_OR_COPYDST);
+    T(log_items[1] == SG_LOGITEM_VALIDATE_IMAGEDESC_INITIAL_DATA_REQUIRED);
+    T(log_items[2] == SG_LOGITEM_VALIDATION_FAILED);
+    T(num_log_called == 3);
+    sg_shutdown();
+}
+
+UTEST(sokol_gfx, make_image_validate_msaa_vs_copy_src) {
+    setup(&(sg_desc){0});
+    sg_image img = sg_make_image(&(sg_image_desc){
+        .usage = { .color_attachment = true, .copy_src = true },
+        .width = 8,
+        .height = 8,
+        .sample_count = 4,
+    });
+    T(sg_query_image_state(img) == SG_RESOURCESTATE_FAILED);
+    T(log_items[0] == SG_LOGITEM_VALIDATE_IMAGEDESC_ATTACHMENT_MSAA_VS_COPY);
+    T(log_items[1] == SG_LOGITEM_VALIDATION_FAILED);
+    T(num_log_called == 2);
+    // also for depth-stencil attachments
+    reset_log_items();
+    img = sg_make_image(&(sg_image_desc){
+        .usage = { .depth_stencil_attachment = true, .copy_src = true },
+        .width = 8,
+        .height = 8,
+        .pixel_format = SG_PIXELFORMAT_DEPTH_STENCIL,
+        .sample_count = 4,
+    });
+    T(sg_query_image_state(img) == SG_RESOURCESTATE_FAILED);
+    T(log_items[0] == SG_LOGITEM_VALIDATE_IMAGEDESC_ATTACHMENT_MSAA_VS_COPY);
+    T(log_items[1] == SG_LOGITEM_VALIDATION_FAILED);
+    T(num_log_called == 2);
+    // non-MSAA attachments can have copy_src
+    reset_log_items();
+    img = sg_make_image(&(sg_image_desc){
+        .usage = { .color_attachment = true, .copy_src = true },
+        .width = 8,
+        .height = 8,
+        .sample_count = 1,
+    });
+    T(sg_query_image_state(img) == SG_RESOURCESTATE_VALID);
+    T(num_log_called == 0);
+    sg_shutdown();
+}
+
+UTEST(sokol_gfx, make_image_validate_msaa_vs_copy_dst) {
+    setup(&(sg_desc){0});
+    sg_image img = sg_make_image(&(sg_image_desc){
+        .usage = { .color_attachment = true, .copy_dst = true },
+        .width = 8,
+        .height = 8,
+        .sample_count = 4,
+    });
+    T(sg_query_image_state(img) == SG_RESOURCESTATE_FAILED);
+    T(log_items[0] == SG_LOGITEM_VALIDATE_IMAGEDESC_ANY_ATTACHMENT_VS_COPYDST);
+    T(log_items[1] == SG_LOGITEM_VALIDATE_IMAGEDESC_ATTACHMENT_MSAA_VS_COPY);
+    T(log_items[2] == SG_LOGITEM_VALIDATION_FAILED);
+    T(num_log_called == 3);
+    sg_shutdown();
+}
+
+UTEST(sokol_gfx, make_image_validate_attachment_vs_copy_dst) {
     setup(&(sg_desc){0});
     sg_image img = sg_make_image(&(sg_image_desc){
         .usage = {
@@ -3116,30 +4369,354 @@ UTEST(sokol_gfx, make_image_validate_rt_immutable) {
         .height = 8,
     });
     T(sg_query_image_state(img) == SG_RESOURCESTATE_FAILED);
-    T(log_items[0] == SG_LOGITEM_VALIDATE_IMAGEDESC_ATTACHMENT_EXPECT_IMMUTABLE);
-    T(log_items[1] == SG_LOGITEM_VALIDATE_IMAGEDESC_COPYDST_VS_ATTACHMENT);
-    T(log_items[2] == SG_LOGITEM_VALIDATION_FAILED);
+    T(log_items[0] == SG_LOGITEM_VALIDATE_IMAGEDESC_ANY_ATTACHMENT_VS_COPYDST);
+    T(log_items[1] == SG_LOGITEM_VALIDATION_FAILED);
+    T(num_log_called == 2);
     sg_shutdown();
 }
 
-UTEST(sokol_gfx, make_image_validate_copy_dst_no_data) {
+UTEST(sokol_gfx, make_image_validate_attachment_vs_write_unsealed) {
     setup(&(sg_desc){0});
-    uint32_t pixels[8][8] = {0};
+    sg_image img = sg_make_image(&(sg_image_desc){
+        .usage = {
+            .resolve_attachment = true,
+            .write_unsealed = true,
+        },
+        .width = 8,
+        .height = 8,
+    });
+    T(sg_query_image_state(img) == SG_RESOURCESTATE_FAILED);
+    T(log_items[0] == SG_LOGITEM_VALIDATE_IMAGEDESC_ANY_ATTACHMENT_VS_WRITEUNSEALED);
+    T(log_items[1] == SG_LOGITEM_VALIDATION_FAILED);
+    T(num_log_called == 2);
+    sg_shutdown();
+}
+
+UTEST(sokol_gfx, make_image_validate_attachment_vs_write_transient) {
+    setup(&(sg_desc){0});
+    sg_image img = sg_make_image(&(sg_image_desc){
+        .usage = {
+            .depth_stencil_attachment = true,
+            .write_transient = true,
+        },
+        .width = 8,
+        .height = 8,
+        .pixel_format = SG_PIXELFORMAT_DEPTH,
+    });
+    T(sg_query_image_state(img) == SG_RESOURCESTATE_FAILED);
+    T(log_items[0] == SG_LOGITEM_VALIDATE_IMAGEDESC_ANY_ATTACHMENT_VS_WRITETRANSIENT);
+    T(log_items[1] == SG_LOGITEM_VALIDATION_FAILED);
+    T(num_log_called == 2);
+    sg_shutdown();
+}
+
+UTEST(sokol_gfx, make_image_validate_attachment_vs_initial_data) {
+    setup(&(sg_desc){0});
+    const uint32_t pixels[8][8] = {0};
+    sg_image img = sg_make_image(&(sg_image_desc){
+        .usage.color_attachment = true,
+        .width = 8,
+        .height = 8,
+        .data = SG_RANGE(pixels),
+    });
+    T(sg_query_image_state(img) == SG_RESOURCESTATE_FAILED);
+    T(log_items[0] == SG_LOGITEM_VALIDATE_IMAGEDESC_ANY_ATTACHMENT_VS_INITIALDATA);
+    T(log_items[1] == SG_LOGITEM_VALIDATION_FAILED);
+    T(num_log_called == 2);
+    sg_shutdown();
+}
+
+UTEST(sokol_gfx, make_image_validate_attachment_pixelformat) {
+    setup(&(sg_desc){0});
+    // compressed formats are not renderable in the dummy backend
+    sg_image img = sg_make_image(&(sg_image_desc){
+        .usage.color_attachment = true,
+        .width = 8,
+        .height = 8,
+        .pixel_format = SG_PIXELFORMAT_BC1_RGBA,
+    });
+    T(sg_query_image_state(img) == SG_RESOURCESTATE_FAILED);
+    T(log_items[0] == SG_LOGITEM_VALIDATE_IMAGEDESC_ATTACHMENT_PIXELFORMAT);
+    T(log_items[1] == SG_LOGITEM_VALIDATE_IMAGEDESC_COLOR_ATTACHMENT_PIXELFORMAT);
+    T(log_items[2] == SG_LOGITEM_VALIDATION_FAILED);
+    T(num_log_called == 3);
+    sg_shutdown();
+}
+
+UTEST(sokol_gfx, make_image_validate_color_attachment_pixelformat) {
+    setup(&(sg_desc){0});
+    sg_image img = sg_make_image(&(sg_image_desc){
+        .usage.color_attachment = true,
+        .width = 8,
+        .height = 8,
+        .pixel_format = SG_PIXELFORMAT_DEPTH,
+    });
+    T(sg_query_image_state(img) == SG_RESOURCESTATE_FAILED);
+    T(log_items[0] == SG_LOGITEM_VALIDATE_IMAGEDESC_COLOR_ATTACHMENT_PIXELFORMAT);
+    T(log_items[1] == SG_LOGITEM_VALIDATE_IMAGEDESC_DEPTHFORMAT_ATTACHMENT_OR_COPYDST);
+    T(log_items[2] == SG_LOGITEM_VALIDATION_FAILED);
+    T(num_log_called == 3);
+    sg_shutdown();
+}
+
+UTEST(sokol_gfx, make_image_validate_color_attachment_vs_depth_stencil_attachment) {
+    setup(&(sg_desc){0});
+    sg_image img = sg_make_image(&(sg_image_desc){
+        .usage = {
+            .color_attachment = true,
+            .depth_stencil_attachment = true,
+        },
+        .width = 8,
+        .height = 8,
+    });
+    T(sg_query_image_state(img) == SG_RESOURCESTATE_FAILED);
+    T(log_items[0] == SG_LOGITEM_VALIDATE_IMAGEDESC_COLOR_ATTACHMENT_VS_DEPTHSTENCIL_ATTACHMENT);
+    T(log_items[1] == SG_LOGITEM_VALIDATE_IMAGEDESC_DEPTHSTENCIL_ATTACHMENT_PIXELFORMAT);
+    T(log_items[2] == SG_LOGITEM_VALIDATION_FAILED);
+    T(num_log_called == 3);
+    sg_shutdown();
+}
+
+UTEST(sokol_gfx, make_image_validate_resolve_attachment_vs_depth_stencil_attachment) {
+    setup(&(sg_desc){0});
+    sg_image img = sg_make_image(&(sg_image_desc){
+        .usage = {
+            .resolve_attachment = true,
+            .depth_stencil_attachment = true,
+        },
+        .width = 8,
+        .height = 8,
+        .pixel_format = SG_PIXELFORMAT_DEPTH,
+    });
+    T(sg_query_image_state(img) == SG_RESOURCESTATE_FAILED);
+    T(log_items[0] == SG_LOGITEM_VALIDATE_IMAGEDESC_RESOLVE_ATTACHMENT_VS_DEPTHSTENCIL_ATTACHMENT);
+    T(log_items[1] == SG_LOGITEM_VALIDATION_FAILED);
+    T(num_log_called == 2);
+    sg_shutdown();
+}
+
+UTEST(sokol_gfx, make_image_validate_resolve_attachment_expect_no_msaa) {
+    setup(&(sg_desc){0});
+    sg_image img = sg_make_image(&(sg_image_desc){
+        .usage.resolve_attachment = true,
+        .width = 8,
+        .height = 8,
+        .sample_count = 4,
+    });
+    T(sg_query_image_state(img) == SG_RESOURCESTATE_FAILED);
+    T(log_items[0] == SG_LOGITEM_VALIDATE_IMAGEDESC_RESOLVE_ATTACHMENT_EXPECT_NO_MSAA);
+    T(log_items[1] == SG_LOGITEM_VALIDATION_FAILED);
+    T(num_log_called == 2);
+    sg_shutdown();
+}
+
+UTEST(sokol_gfx, make_image_validate_depth_stencil_attachment_pixelformat) {
+    setup(&(sg_desc){0});
+    sg_image img = sg_make_image(&(sg_image_desc){
+        .usage.depth_stencil_attachment = true,
+        .width = 8,
+        .height = 8,
+        .pixel_format = SG_PIXELFORMAT_RGBA8,
+    });
+    T(sg_query_image_state(img) == SG_RESOURCESTATE_FAILED);
+    T(log_items[0] == SG_LOGITEM_VALIDATE_IMAGEDESC_DEPTHSTENCIL_ATTACHMENT_PIXELFORMAT);
+    T(log_items[1] == SG_LOGITEM_VALIDATION_FAILED);
+    T(num_log_called == 2);
+    sg_shutdown();
+}
+
+UTEST(sokol_gfx, make_image_validate_depth_stencil_attachment_vs_storage_image) {
+    setup(&(sg_desc){0});
+    // dummy backend has no storage image formats
+    _sg.formats[SG_PIXELFORMAT_DEPTH].write = true;
+    sg_image img = sg_make_image(&(sg_image_desc){
+        .usage = {
+            .depth_stencil_attachment = true,
+            .storage_image = true,
+        },
+        .width = 8,
+        .height = 8,
+        .pixel_format = SG_PIXELFORMAT_DEPTH,
+    });
+    T(sg_query_image_state(img) == SG_RESOURCESTATE_FAILED);
+    T(log_items[0] == SG_LOGITEM_VALIDATE_IMAGEDESC_DEPTHSTENCIL_ATTACHMENT_VS_STORAGEIMAGE);
+    T(log_items[1] == SG_LOGITEM_VALIDATION_FAILED);
+    T(num_log_called == 2);
+    sg_shutdown();
+}
+
+// storage images can have initial data
+UTEST(sokol_gfx, make_image_storage_image_with_initial_data) {
+    setup(&(sg_desc){0});
+    _sg.formats[SG_PIXELFORMAT_RGBA8].write = true;
+    const uint32_t pixels[8][8] = {0};
+    sg_image img = sg_make_image(&(sg_image_desc){
+        .usage.storage_image = true,
+        .width = 8,
+        .height = 8,
+        .data = SG_RANGE(pixels),
+    });
+    T(sg_query_image_state(img) == SG_RESOURCESTATE_VALID);
+    T(num_log_called == 0);
+    sg_shutdown();
+}
+
+// storage images can be written while unsealed
+UTEST(sokol_gfx, make_image_storage_image_write_unsealed) {
+    setup(&(sg_desc){0});
+    _sg.formats[SG_PIXELFORMAT_RGBA8].write = true;
+    const uint32_t pixels[8][8] = {0};
+    sg_image img = sg_make_image(&(sg_image_desc){
+        .usage = { .storage_image = true, .write_unsealed = true },
+        .width = 8,
+        .height = 8,
+    });
+    T(sg_query_image_state(img) == SG_RESOURCESTATE_UNSEALED);
+    sg_write_image_unsealed(&(sg_write_image_desc){ .src.data = SG_RANGE(pixels), .dst.image = img });
+    sg_seal_image(img);
+    T(sg_query_image_state(img) == SG_RESOURCESTATE_VALID);
+    T(num_log_called == 0);
+    sg_shutdown();
+}
+
+UTEST(sokol_gfx, make_image_validate_storage_image_vs_write_transient) {
+    setup(&(sg_desc){0});
+    _sg.formats[SG_PIXELFORMAT_RGBA8].write = true;
+    sg_image img = sg_make_image(&(sg_image_desc){
+        .usage = {
+            .storage_image = true,
+            .write_transient = true,
+        },
+        .width = 8,
+        .height = 8,
+    });
+    T(sg_query_image_state(img) == SG_RESOURCESTATE_FAILED);
+    T(log_items[0] == SG_LOGITEM_VALIDATE_IMAGEDESC_STORAGEIMAGE_VS_WRITETRANSIENT);
+    T(log_items[1] == SG_LOGITEM_VALIDATION_FAILED);
+    T(num_log_called == 2);
+    sg_shutdown();
+}
+
+UTEST(sokol_gfx, make_image_validate_write_unsealed_vs_write_transient) {
+    setup(&(sg_desc){0});
+    sg_image img = sg_make_image(&(sg_image_desc){
+        .usage = {
+            .write_unsealed = true,
+            .write_transient = true,
+        },
+        .width = 8,
+        .height = 8,
+    });
+    T(sg_query_image_state(img) == SG_RESOURCESTATE_FAILED);
+    T(log_items[0] == SG_LOGITEM_VALIDATE_IMAGEDESC_WRITEUNSEALED_VS_WRITETRANSIENT);
+    T(log_items[1] == SG_LOGITEM_VALIDATION_FAILED);
+    T(num_log_called == 2);
+    sg_shutdown();
+}
+
+// copy_dst images can be written while unsealed
+UTEST(sokol_gfx, make_image_write_unsealed_copy_dst_ok) {
+    setup(&(sg_desc){0});
+    const uint32_t pixels[8][8] = {0};
+    sg_image img = sg_make_image(&(sg_image_desc){
+        .usage = {
+            .write_unsealed = true,
+            .copy_dst = true,
+        },
+        .width = 8,
+        .height = 8,
+    });
+    T(sg_query_image_state(img) == SG_RESOURCESTATE_UNSEALED);
+    sg_write_image_unsealed(&(sg_write_image_desc){ .src.data = SG_RANGE(pixels), .dst.image = img });
+    sg_seal_image(img);
+    T(sg_query_image_state(img) == SG_RESOURCESTATE_VALID);
+    T(num_log_called == 0);
+    sg_shutdown();
+}
+
+UTEST(sokol_gfx, make_image_validate_write_unsealed_vs_initial_data) {
+    setup(&(sg_desc){0});
+    const uint32_t pixels[8][8] = {0};
+    sg_image img = sg_make_image(&(sg_image_desc){
+        .usage.write_unsealed = true,
+        .width = 8,
+        .height = 8,
+        .data = SG_RANGE(pixels),
+    });
+    T(sg_query_image_state(img) == SG_RESOURCESTATE_FAILED);
+    T(log_items[0] == SG_LOGITEM_VALIDATE_IMAGEDESC_WRITEUNSEALED_VS_INITIALDATA);
+    T(log_items[1] == SG_LOGITEM_VALIDATION_FAILED);
+    T(num_log_called == 2);
+    sg_shutdown();
+}
+
+UTEST(sokol_gfx, make_image_validate_write_transient_vs_copy_dst) {
+    setup(&(sg_desc){0});
+    sg_image img = sg_make_image(&(sg_image_desc){
+        .usage = {
+            .write_transient = true,
+            .copy_dst = true,
+        },
+        .width = 8,
+        .height = 8,
+    });
+    T(sg_query_image_state(img) == SG_RESOURCESTATE_FAILED);
+    T(log_items[0] == SG_LOGITEM_VALIDATE_IMAGEDESC_WRITETRANSIENT_VS_COPYDST);
+    T(log_items[1] == SG_LOGITEM_VALIDATION_FAILED);
+    T(num_log_called == 2);
+    sg_shutdown();
+}
+
+UTEST(sokol_gfx, make_image_validate_write_transient_vs_initial_data) {
+    setup(&(sg_desc){0});
+    const uint32_t pixels[8][8] = {0};
+    sg_image img = sg_make_image(&(sg_image_desc){
+        .usage.write_transient = true,
+        .width = 8,
+        .height = 8,
+        .data = SG_RANGE(pixels),
+    });
+    T(sg_query_image_state(img) == SG_RESOURCESTATE_FAILED);
+    T(log_items[0] == SG_LOGITEM_VALIDATE_IMAGEDESC_WRITETRANSIENT_VS_INITIALDATA);
+    T(log_items[1] == SG_LOGITEM_VALIDATION_FAILED);
+    T(num_log_called == 2);
+    sg_shutdown();
+}
+
+// copy_dst images can have initial data
+UTEST(sokol_gfx, make_image_copy_dst_with_initial_data_ok) {
+    setup(&(sg_desc){0});
+    const uint32_t pixels[8][8] = {0};
     sg_image img = sg_make_image(&(sg_image_desc){
         .usage.copy_dst = true,
         .width = 8,
         .height = 8,
-        .data.mip_levels[0] = SG_RANGE(pixels),
+        .data = SG_RANGE(pixels),
+    });
+    T(sg_query_image_state(img) == SG_RESOURCESTATE_VALID);
+    T(num_log_called == 0);
+    sg_shutdown();
+}
+
+UTEST(sokol_gfx, make_image_validate_injected_expect_no_data) {
+    setup(&(sg_desc){0});
+    uint32_t pixels[8][8] = {0};
+    sg_image img = sg_make_image(&(sg_image_desc){
+        .width = 8,
+        .height = 8,
+        .data = SG_RANGE(pixels),
+        .gl_texture = 1,
     });
     T(sg_query_image_state(img) == SG_RESOURCESTATE_FAILED);
-    T(log_items[0] == SG_LOGITEM_VALIDATE_IMAGEDESC_WRITABLE_NO_DATA);
+    T(log_items[0] == SG_LOGITEM_VALIDATE_IMAGEDESC_INJECTED_EXPECT_NO_DATA);
     T(log_items[1] == SG_LOGITEM_VALIDATION_FAILED);
+    T(num_log_called == 2);
     sg_shutdown();
 }
 
 UTEST(sokol_gfx, make_image_compressed_writable) {
     setup(&(sg_desc){0});
-    // compressed images don't need to be immutable
+    // compressed images can be copy-dst or write-transient
     sg_image img0 = sg_make_image(&(sg_image_desc){
         .usage.copy_dst = true,
         .width = 8,
@@ -3158,16 +4735,31 @@ UTEST(sokol_gfx, make_image_compressed_writable) {
     sg_shutdown();
 }
 
-UTEST(sokol_gfx, make_image_validate_nodata) {
+UTEST(sokol_gfx, make_image_validate_initial_data_required) {
     setup(&(sg_desc){0});
     sg_image img = sg_make_image(&(sg_image_desc){
         .width = 8,
         .height = 8,
     });
     T(sg_query_image_state(img) == SG_RESOURCESTATE_FAILED);
-    T(log_items[0] == SG_LOGITEM_VALIDATE_IMAGEDATA_NODATA);
-    T(log_items[1] == SG_LOGITEM_VALIDATE_IMAGEDATA_DATA_SIZE);
+    T(log_items[0] == SG_LOGITEM_VALIDATE_IMAGEDESC_INITIAL_DATA_REQUIRED);
+    T(log_items[1] == SG_LOGITEM_VALIDATION_FAILED);
+    T(num_log_called == 2);
+    sg_shutdown();
+}
+
+UTEST(sokol_gfx, make_image_validate_no_data_but_size_set) {
+    setup(&(sg_desc){0});
+    sg_image img = sg_make_image(&(sg_image_desc){
+        .width = 8,
+        .height = 8,
+        .data.size = 8 * 8 * 4,
+    });
+    T(sg_query_image_state(img) == SG_RESOURCESTATE_FAILED);
+    T(log_items[0] == SG_LOGITEM_VALIDATE_IMAGEDESC_NO_DATA_BUT_SIZE_SET);
+    T(log_items[1] == SG_LOGITEM_VALIDATE_IMAGEDESC_INITIAL_DATA_REQUIRED);
     T(log_items[2] == SG_LOGITEM_VALIDATION_FAILED);
+    T(num_log_called == 3);
     sg_shutdown();
 }
 
@@ -3177,53 +4769,147 @@ UTEST(sokol_gfx, make_image_validate_data_size) {
     sg_image img = sg_make_image(&(sg_image_desc){
         .width = 8,
         .height = 8,
-        .data.mip_levels[0] = SG_RANGE(pixels),
+        .data = SG_RANGE(pixels),
     });
     T(sg_query_image_state(img) == SG_RESOURCESTATE_FAILED);
-    T(log_items[0] == SG_LOGITEM_VALIDATE_IMAGEDATA_DATA_SIZE);
+    T(log_items[0] == SG_LOGITEM_VALIDATE_IMAGEDESC_DATA_SIZE);
     T(log_items[1] == SG_LOGITEM_VALIDATION_FAILED);
+    T(num_log_called == 2);
+    sg_shutdown();
+}
+
+UTEST(sokol_gfx, make_image_data_size_mipmaps_ok) {
+    setup(&(sg_desc){0});
+    // all mips tightly packed: 8x8 + 4x4 + 2x2 + 1x1
+    uint32_t pixels[8*8 + 4*4 + 2*2 + 1*1] = {0};
+    sg_image img = sg_make_image(&(sg_image_desc){
+        .width = 8,
+        .height = 8,
+        .num_mipmaps = 4,
+        .data = SG_RANGE(pixels),
+    });
+    T(sg_query_image_state(img) == SG_RESOURCESTATE_VALID);
+    T(num_log_called == 0);
     sg_shutdown();
 }
 
 UTEST(sokol_gfx, make_image_validate_missing_mipdata) {
     setup(&(sg_desc){0});
-    uint32_t mip0[8][8] = {0};
-    uint32_t mip1[4][4] = {0};
-    uint32_t mip2[2][2] = {0};
+    // last mip is missing
+    uint32_t pixels[8*8 + 4*4 + 2*2] = {0};
     sg_image img = sg_make_image(&(sg_image_desc){
         .width = 8,
         .height = 8,
         .num_mipmaps = 4,
-        .data.mip_levels[0] = SG_RANGE(mip0),
-        .data.mip_levels[1] = SG_RANGE(mip1),
-        .data.mip_levels[2] = SG_RANGE(mip2),
+        .data = SG_RANGE(pixels),
     });
     T(sg_query_image_state(img) == SG_RESOURCESTATE_FAILED);
-    T(log_items[0] == SG_LOGITEM_VALIDATE_IMAGEDATA_NODATA);
-    T(log_items[1] == SG_LOGITEM_VALIDATE_IMAGEDATA_DATA_SIZE);
-    T(log_items[2] == SG_LOGITEM_VALIDATION_FAILED);
+    T(log_items[0] == SG_LOGITEM_VALIDATE_IMAGEDESC_DATA_SIZE);
+    T(log_items[1] == SG_LOGITEM_VALIDATION_FAILED);
+    T(num_log_called == 2);
     sg_shutdown();
 }
 
-UTEST(sokol_gfx, make_image_validate_wrong_mipsize) {
+UTEST(sokol_gfx, make_image_data_size_array_ok) {
     setup(&(sg_desc){0});
-    uint32_t mip0[8][8] = {0};
-    uint32_t mip1[4][4] = {0};
-    uint32_t mip2[2][2] = {0};
-    uint32_t mip3[1][1] = {0};
+    // array layers do not shrink with mip levels
+    uint32_t pixels[(8*8 + 4*4) * 3] = {0};
+    sg_image img = sg_make_image(&(sg_image_desc){
+        .type = SG_IMAGETYPE_ARRAY,
+        .width = 8,
+        .height = 8,
+        .num_slices = 3,
+        .num_mipmaps = 2,
+        .data = SG_RANGE(pixels),
+    });
+    T(sg_query_image_state(img) == SG_RESOURCESTATE_VALID);
+    T(num_log_called == 0);
+    sg_shutdown();
+}
+
+UTEST(sokol_gfx, make_image_validate_data_size_array) {
+    setup(&(sg_desc){0});
+    // data for only one array layer
+    uint32_t pixels[8*8 + 4*4] = {0};
+    sg_image img = sg_make_image(&(sg_image_desc){
+        .type = SG_IMAGETYPE_ARRAY,
+        .width = 8,
+        .height = 8,
+        .num_slices = 3,
+        .num_mipmaps = 2,
+        .data = SG_RANGE(pixels),
+    });
+    T(sg_query_image_state(img) == SG_RESOURCESTATE_FAILED);
+    T(log_items[0] == SG_LOGITEM_VALIDATE_IMAGEDESC_DATA_SIZE);
+    T(log_items[1] == SG_LOGITEM_VALIDATION_FAILED);
+    T(num_log_called == 2);
+    sg_shutdown();
+}
+
+UTEST(sokol_gfx, make_image_data_size_cube_ok) {
+    setup(&(sg_desc){0});
+    uint32_t pixels[8*8*6] = {0};
+    sg_image img = sg_make_image(&(sg_image_desc){
+        .type = SG_IMAGETYPE_CUBE,
+        .width = 8,
+        .height = 8,
+        .num_slices = 6,
+        .data = SG_RANGE(pixels),
+    });
+    T(sg_query_image_state(img) == SG_RESOURCESTATE_VALID);
+    T(num_log_called == 0);
+    sg_shutdown();
+}
+
+UTEST(sokol_gfx, make_image_data_size_3d_ok) {
+    setup(&(sg_desc){0});
+    // 3D depth shrinks with mip levels: 8x8x8 + 4x4x4 + 2x2x2 + 1x1x1
+    uint32_t pixels[8*8*8 + 4*4*4 + 2*2*2 + 1*1*1] = {0};
+    sg_image img = sg_make_image(&(sg_image_desc){
+        .type = SG_IMAGETYPE_3D,
+        .width = 8,
+        .height = 8,
+        .num_slices = 8,
+        .num_mipmaps = 4,
+        .data = SG_RANGE(pixels),
+    });
+    T(sg_query_image_state(img) == SG_RESOURCESTATE_VALID);
+    T(num_log_called == 0);
+    sg_shutdown();
+}
+
+UTEST(sokol_gfx, make_image_validate_data_size_3d) {
+    setup(&(sg_desc){0});
+    // wrong: depth does not shrink like array layers
+    uint32_t pixels[(8*8 + 4*4 + 2*2 + 1*1) * 8] = {0};
+    sg_image img = sg_make_image(&(sg_image_desc){
+        .type = SG_IMAGETYPE_3D,
+        .width = 8,
+        .height = 8,
+        .num_slices = 8,
+        .num_mipmaps = 4,
+        .data = SG_RANGE(pixels),
+    });
+    T(sg_query_image_state(img) == SG_RESOURCESTATE_FAILED);
+    T(log_items[0] == SG_LOGITEM_VALIDATE_IMAGEDESC_DATA_SIZE);
+    T(log_items[1] == SG_LOGITEM_VALIDATION_FAILED);
+    T(num_log_called == 2);
+    sg_shutdown();
+}
+
+UTEST(sokol_gfx, make_image_data_size_compressed_ok) {
+    setup(&(sg_desc){0});
+    // BC1: 8 bytes per 4x4 block, small mips use one block
+    uint8_t pixels[(2*2 + 1 + 1 + 1) * 8] = {0};
     sg_image img = sg_make_image(&(sg_image_desc){
         .width = 8,
         .height = 8,
         .num_mipmaps = 4,
-        .data.mip_levels[0] = SG_RANGE(mip0),
-        .data.mip_levels[1] = SG_RANGE(mip2),
-        .data.mip_levels[2] = SG_RANGE(mip1),
-        .data.mip_levels[3] = SG_RANGE(mip3)
+        .pixel_format = SG_PIXELFORMAT_BC1_RGBA,
+        .data = SG_RANGE(pixels),
     });
-    T(sg_query_image_state(img) == SG_RESOURCESTATE_FAILED);
-    T(log_items[0] == SG_LOGITEM_VALIDATE_IMAGEDATA_DATA_SIZE);
-    T(log_items[1] == SG_LOGITEM_VALIDATE_IMAGEDATA_DATA_SIZE);
-    T(log_items[2] == SG_LOGITEM_VALIDATION_FAILED);
+    T(sg_query_image_state(img) == SG_RESOURCESTATE_VALID);
+    T(num_log_called == 0);
     sg_shutdown();
 }
 
@@ -3478,43 +5164,6 @@ UTEST(sokol_gfx, make_view_validate_image_no_usage) {
     });
     T(sg_query_view_state(view) == SG_RESOURCESTATE_FAILED);
     T(log_items[0] == SG_LOGITEM_VALIDATE_VIEWDESC_COLORATTACHMENT_USAGE);
-    T(log_items[1] == SG_LOGITEM_VALIDATION_FAILED);
-    sg_shutdown();
-}
-
-UTEST(sokol_gfx, make_view_validate_color_inv_pixelformat) {
-    setup(&(sg_desc){0});
-    const sg_image_desc img_desc = {
-        .usage.color_attachment = true,
-        .width = 8,
-        .height = 8,
-        .pixel_format = SG_PIXELFORMAT_DEPTH,
-    };
-    reset_log_items();
-    const sg_view view = sg_make_view(&(sg_view_desc){
-        .color_attachment.image = sg_make_image(&img_desc),
-    });
-    T(sg_query_view_state(view) == SG_RESOURCESTATE_FAILED);
-    T(log_items[0] == SG_LOGITEM_VALIDATE_VIEWDESC_COLORATTACHMENT_PIXELFORMAT);
-    T(log_items[1] == SG_LOGITEM_VALIDATION_FAILED);
-    sg_shutdown();
-}
-
-UTEST(sokol_gfx, make_view_validate_depth_inv_pixelformat) {
-    setup(&(sg_desc){0});
-    const sg_image_desc img_desc = {
-        .usage.depth_stencil_attachment = true,
-        .width = 8,
-        .height = 8,
-        // need to explicitly use a non-depth pixel format, otherwise
-        // the default depth format will be picked
-        .pixel_format = SG_PIXELFORMAT_RGBA8,
-    };
-    const sg_view view = sg_make_view(&(sg_view_desc){
-        .depth_stencil_attachment.image = sg_make_image(&img_desc),
-    });
-    T(sg_query_view_state(view) == SG_RESOURCESTATE_FAILED);
-    T(log_items[0] == SG_LOGITEM_VALIDATE_VIEWDESC_DEPTHSTENCILATTACHMENT_PIXELFORMAT);
     T(log_items[1] == SG_LOGITEM_VALIDATION_FAILED);
     sg_shutdown();
 }
@@ -4313,8 +5962,9 @@ UTEST(sokol_gfx, write_image_tiny_pitches_rejected) {
     });
     T(log_items[0] == SG_LOGITEM_VALIDATE_WRITEIMAGE_BYTESPERROW_TOO_SMALL);
     T(log_items[1] == SG_LOGITEM_VALIDATE_WRITEIMAGE_BYTESPERSLICE_TOO_SMALL);
-    T(log_items[2] == SG_LOGITEM_VALIDATION_FAILED);
-    T(num_log_called == 3);
+    T(log_items[2] == SG_LOGITEM_VALIDATE_WRITEIMAGE_READ_OVERFLOW);
+    T(log_items[3] == SG_LOGITEM_VALIDATION_FAILED);
+    T(num_log_called == 4);
     sg_shutdown();
 }
 
@@ -4647,6 +6297,8 @@ typedef struct {
     sg_view view2;              // another storage buffer view on buf
     sg_buffer other_buf;        // a second storage buffer
     sg_view other_view;         // storage buffer view on other_buf
+    sg_buffer ind_buf;          // storage + indirect buffer
+    sg_view ind_view;           // storage buffer view on ind_buf
     sg_pipeline fs_rw_pip;      // views[0]: fragment read/write
     sg_pipeline fs_ro_pip;      // views[0]: fragment readonly
     sg_pipeline vs_ro_pip;      // views[0]: vertex readonly
@@ -4668,6 +6320,11 @@ static sbuf_rw_setup_t create_sbuf_rw_setup(void) {
     s.view2 = sg_make_view(&(sg_view_desc){ .storage_buffer.buffer = s.buf });
     s.other_buf = sg_make_buffer(&(sg_buffer_desc){ .usage.storage_buffer = true, .size = 64 });
     s.other_view = sg_make_view(&(sg_view_desc){ .storage_buffer.buffer = s.other_buf });
+    s.ind_buf = sg_make_buffer(&(sg_buffer_desc){
+        .usage = { .storage_buffer = true, .indirect_buffer = true },
+        .data = SG_RANGE(data),
+    });
+    s.ind_view = sg_make_view(&(sg_view_desc){ .storage_buffer.buffer = s.ind_buf });
     s.fs_rw_pip = sg_make_pipeline(&(sg_pipeline_desc){
         .shader = sg_make_shader(&(sg_shader_desc){
             .views[0].storage_buffer = { .stage = SG_SHADERSTAGE_FRAGMENT, .readonly = false },
@@ -4733,6 +6390,8 @@ UTEST(sokol_gfx, sbuf_rw_setup_valid) {
     T(sg_query_view_state(s.view2) == SG_RESOURCESTATE_VALID);
     T(sg_query_buffer_state(s.other_buf) == SG_RESOURCESTATE_VALID);
     T(sg_query_view_state(s.other_view) == SG_RESOURCESTATE_VALID);
+    T(sg_query_buffer_state(s.ind_buf) == SG_RESOURCESTATE_VALID);
+    T(sg_query_view_state(s.ind_view) == SG_RESOURCESTATE_VALID);
     T(sg_query_pipeline_state(s.fs_rw_pip) == SG_RESOURCESTATE_VALID);
     T(sg_query_pipeline_state(s.fs_ro_pip) == SG_RESOURCESTATE_VALID);
     T(sg_query_pipeline_state(s.vs_ro_pip) == SG_RESOURCESTATE_VALID);
@@ -4886,6 +6545,85 @@ UTEST(sokol_gfx, apply_bindings_index_buffer_then_sbuf_readwrite) {
     T(num_log_called == 2);
     sg_end_pass();
     sg_commit();
+    sg_shutdown();
+}
+
+// read/write storage buffer and indirect buffer in the same draw call
+UTEST(sokol_gfx, draw_indirect_sbuf_readwrite_same_draw) {
+    setup_with_compute(&(sg_desc){0});
+    sbuf_rw_setup_t s = create_sbuf_rw_setup();
+    sg_begin_pass(SBUF_RW_TEST_PASS);
+    apply_sbuf_rw(&s, s.ind_view);
+    reset_log_items();
+    sg_draw_indirect(s.ind_buf, 0);
+    T(log_items[0] == SG_LOGITEM_VALIDATE_DRAW_INDIRECT_BUFFER_VS_SBVIEW_READWRITE);
+    T(log_items[1] == SG_LOGITEM_VALIDATION_FAILED);
+    T(num_log_called == 2);
+    sg_end_pass();
+    sg_commit();
+    sg_shutdown();
+}
+
+// read/write storage buffer in an earlier draw call of the same render pass
+UTEST(sokol_gfx, draw_indirect_sbuf_readwrite_earlier_draw) {
+    setup_with_compute(&(sg_desc){0});
+    sbuf_rw_setup_t s = create_sbuf_rw_setup();
+    sg_begin_pass(SBUF_RW_TEST_PASS);
+    apply_sbuf_rw(&s, s.ind_view);
+    sg_draw(0, 3, 1);
+    sg_apply_pipeline(s.fs_ro_pip);
+    sg_apply_bindings(&(sg_bindings){ .views[0] = s.other_view });
+    reset_log_items();
+    sg_draw_indirect(s.ind_buf, 0);
+    T(log_items[0] == SG_LOGITEM_VALIDATE_DRAW_INDIRECT_BUFFER_VS_SBVIEW_READWRITE);
+    T(log_items[1] == SG_LOGITEM_VALIDATION_FAILED);
+    T(num_log_called == 2);
+    sg_end_pass();
+    sg_commit();
+    sg_shutdown();
+}
+
+// indirect buffer first, then bound as read/write storage buffer in the same render pass
+UTEST(sokol_gfx, draw_indirect_then_sbuf_readwrite) {
+    setup_with_compute(&(sg_desc){0});
+    sbuf_rw_setup_t s = create_sbuf_rw_setup();
+    sg_begin_pass(SBUF_RW_TEST_PASS);
+    sg_apply_pipeline(s.fs_ro_pip);
+    sg_apply_bindings(&(sg_bindings){ .views[0] = s.other_view });
+    sg_draw_indirect(s.ind_buf, 0);
+    T(num_log_called == 0);
+    reset_log_items();
+    apply_sbuf_rw(&s, s.ind_view);
+    T(log_items[0] == SG_LOGITEM_VALIDATE_ABND_SBVIEW_READWRITE_VS_READ);
+    T(log_items[1] == SG_LOGITEM_VALIDATION_FAILED);
+    T(num_log_called == 2);
+    sg_end_pass();
+    sg_commit();
+    sg_shutdown();
+}
+
+// read/write storage buffer and indirect buffer in separate passes is ok
+UTEST(sokol_gfx, draw_indirect_sbuf_readwrite_separate_passes_ok) {
+    setup_with_compute(&(sg_desc){0});
+    sbuf_rw_setup_t s = create_sbuf_rw_setup();
+    // written in fragment shader in previous render pass
+    sg_begin_pass(SBUF_RW_TEST_PASS);
+    apply_sbuf_rw(&s, s.ind_view);
+    sg_draw(0, 3, 1);
+    sg_end_pass();
+    // written in compute pass
+    sg_begin_pass(&(sg_pass){ .compute = true });
+    sg_apply_pipeline(s.cs_rw_pip);
+    sg_apply_bindings(&(sg_bindings){ .views[0] = s.ind_view });
+    sg_dispatch(1, 1, 1);
+    sg_end_pass();
+    sg_begin_pass(SBUF_RW_TEST_PASS);
+    sg_apply_pipeline(s.fs_ro_pip);
+    sg_apply_bindings(&(sg_bindings){ .views[0] = s.other_view });
+    sg_draw_indirect(s.ind_buf, 0);
+    sg_end_pass();
+    sg_commit();
+    T(num_log_called == 0);
     sg_shutdown();
 }
 
@@ -5064,6 +6802,1275 @@ UTEST(sokol_gfx, apply_bindings_sbuf_readwrite_write_transient) {
     T(log_items[1] == SG_LOGITEM_VALIDATION_FAILED);
     T(num_log_called == 2);
     sg_end_pass();
+    sg_commit();
+    sg_shutdown();
+}
+
+// An error in sg_apply_pipeline(), sg_apply_bindings() or sg_apply_uniforms(),
+// or an invalid resource in sg_apply_bindings(), must skip draws only until
+// the next successful call of the same type (see issue #1644). Uniforms are
+// tracked per uniform block slot, an sg_apply_uniforms() error in one slot
+// is not cleared by a successful call in another slot. A successful
+// sg_apply_pipeline() also clears earlier bindings and uniforms errors.
+// The tests run all op sequences which start with an apply-pipeline op,
+// followed by NDV_SEQ_LEN ops, and check the draw state before each draw
+// or dispatch against the expected state.
+#define NDV_SEQ_LEN (5)
+#define NDV_MAX_PRINTED_FAILURES (8)
+#define NDV_UB_LAST (SG_MAX_UNIFORMBLOCK_BINDSLOTS - 1)
+
+typedef enum {
+    NDV_PIP_OK,
+    NDV_PIP_ERR,
+    NDV_BND_OK,
+    NDV_BND_ERR,
+    NDV_BND_INVRES,
+    NDV_UB0_OK,
+    NDV_UB0_ERR,
+    NDV_UBN_OK,     // last uniform block slot
+    NDV_UBN_ERR,
+    NDV_DRAW,
+    NDV_DRAW_EX,
+    NDV_DISPATCH,
+    NDV_NUM_OPS,
+} ndv_op_t;
+
+static const char* ndv_op_names[NDV_NUM_OPS] = {
+    "pip_ok", "pip_err", "bnd_ok", "bnd_err", "bnd_invres", "ub0_ok", "ub0_err", "ubN_ok", "ubN_err", "draw", "draw_ex", "dispatch",
+};
+
+typedef struct {
+    sg_pipeline pip_ok;
+    sg_pipeline pip_err;        // a failed pipeline, fails validation
+    sg_bindings bnd_ok;
+    sg_bindings bnd_err;        // fails validation
+    sg_bindings bnd_invres;     // an invalid resource, no validation error
+} ndv_setup_t;
+
+// expected per-type draw state
+typedef struct {
+    bool pip;
+    bool bnd;
+    bool ub0;
+    bool ubn;
+} ndv_state_t;
+
+static bool ndv_next_draw_enabled(void) {
+    return !_sg_skipdraw_any();
+}
+
+static const sg_pass* ndv_render_pass(void) {
+    static const sg_pass pass = {
+        .swapchain = {
+            .width = 64,
+            .height = 64,
+            .sample_count = 1,
+            .color_format = SG_PIXELFORMAT_RGBA8,
+        },
+    };
+    return &pass;
+}
+
+static const sg_pass* ndv_compute_pass(void) {
+    static const sg_pass pass = { .compute = true };
+    return &pass;
+}
+
+static ndv_setup_t ndv_create_render_setup(void) {
+    ndv_setup_t s = {0};
+    const float vertices[12] = {0};
+    sg_buffer vbuf = sg_make_buffer(&(sg_buffer_desc){ .data = SG_RANGE(vertices) });
+    sg_buffer failed_vbuf = sg_alloc_buffer();
+    sg_fail_buffer(failed_vbuf);
+    s.pip_ok = sg_make_pipeline(&(sg_pipeline_desc){
+        .shader = sg_make_shader(&(sg_shader_desc){
+            .uniform_blocks = {
+                [0] = { .stage = SG_SHADERSTAGE_VERTEX, .size = 16 },
+                [NDV_UB_LAST] = { .stage = SG_SHADERSTAGE_FRAGMENT, .size = 32 },
+            },
+        }),
+        .layout.attrs[0].format = SG_VERTEXFORMAT_FLOAT3,
+    });
+    s.pip_err = sg_alloc_pipeline();
+    sg_fail_pipeline(s.pip_err);
+    s.bnd_ok = (sg_bindings){ .vertex_buffers[0] = vbuf };
+    // the pipeline is not indexed, and vbuf is no index buffer
+    s.bnd_err = (sg_bindings){ .vertex_buffers[0] = vbuf, .index_buffer = vbuf };
+    s.bnd_invres = (sg_bindings){ .vertex_buffers[0] = failed_vbuf };
+    return s;
+}
+
+static ndv_setup_t ndv_create_compute_setup(void) {
+    ndv_setup_t s = {0};
+    const float vertices[12] = {0};
+    sg_buffer vbuf = sg_make_buffer(&(sg_buffer_desc){ .data = SG_RANGE(vertices) });
+    sg_buffer sbuf = sg_make_buffer(&(sg_buffer_desc){ .usage.storage_buffer = true, .size = 64 });
+    sg_view view = sg_make_view(&(sg_view_desc){ .storage_buffer.buffer = sbuf });
+    // a view on a destroyed buffer
+    sg_buffer dead_sbuf = sg_make_buffer(&(sg_buffer_desc){ .usage.storage_buffer = true, .size = 64 });
+    sg_view dead_view = sg_make_view(&(sg_view_desc){ .storage_buffer.buffer = dead_sbuf });
+    sg_destroy_buffer(dead_sbuf);
+    s.pip_ok = sg_make_pipeline(&(sg_pipeline_desc){
+        .compute = true,
+        .shader = sg_make_shader(&(sg_shader_desc){
+            .compute_func.source = "cs",
+            .views[0].storage_buffer = { .stage = SG_SHADERSTAGE_COMPUTE, .readonly = true },
+            .uniform_blocks = {
+                [0] = { .stage = SG_SHADERSTAGE_COMPUTE, .size = 16 },
+                [NDV_UB_LAST] = { .stage = SG_SHADERSTAGE_COMPUTE, .size = 32 },
+            },
+        }),
+    });
+    s.pip_err = sg_alloc_pipeline();
+    sg_fail_pipeline(s.pip_err);
+    s.bnd_ok = (sg_bindings){ .views[0] = view };
+    // vertex buffers are not allowed in compute passes
+    s.bnd_err = (sg_bindings){ .views[0] = view, .vertex_buffers[0] = vbuf };
+    s.bnd_invres = (sg_bindings){ .views[0] = dead_view };
+    return s;
+}
+
+static bool ndv_is_draw_op(ndv_op_t op) {
+    return (op == NDV_DRAW) || (op == NDV_DRAW_EX) || (op == NDV_DISPATCH);
+}
+
+static void ndv_apply_op(const ndv_setup_t* s, ndv_op_t op, ndv_state_t* state) {
+    // slot 0 has 16 bytes, the last slot 32 bytes
+    static const float ub_data[8] = {0};
+    switch (op) {
+        case NDV_PIP_OK:
+            sg_apply_pipeline(s->pip_ok);
+            state->pip = state->bnd = state->ub0 = state->ubn = true;
+            break;
+        case NDV_PIP_ERR:
+            sg_apply_pipeline(s->pip_err);
+            state->pip = false;
+            break;
+        case NDV_BND_OK:
+            sg_apply_bindings(&s->bnd_ok);
+            state->bnd = true;
+            break;
+        case NDV_BND_ERR:
+            sg_apply_bindings(&s->bnd_err);
+            state->bnd = false;
+            break;
+        case NDV_BND_INVRES:
+            sg_apply_bindings(&s->bnd_invres);
+            state->bnd = false;
+            break;
+        case NDV_UB0_OK:
+            sg_apply_uniforms(0, &(sg_range){ .ptr = ub_data, .size = 16 });
+            state->ub0 = true;
+            break;
+        case NDV_UB0_ERR:
+            // wrong uniform block size
+            sg_apply_uniforms(0, &(sg_range){ .ptr = ub_data, .size = 8 });
+            state->ub0 = false;
+            break;
+        case NDV_UBN_OK:
+            sg_apply_uniforms(NDV_UB_LAST, &(sg_range){ .ptr = ub_data, .size = 32 });
+            state->ubn = true;
+            break;
+        case NDV_UBN_ERR:
+            // wrong uniform block size
+            sg_apply_uniforms(NDV_UB_LAST, &(sg_range){ .ptr = ub_data, .size = 16 });
+            state->ubn = false;
+            break;
+        case NDV_DRAW:
+            sg_draw(0, 3, 1);
+            break;
+        case NDV_DRAW_EX:
+            sg_draw_ex(0, 3, 1, 0, 0);
+            break;
+        case NDV_DISPATCH:
+            sg_dispatch(1, 1, 1);
+            break;
+        default:
+            break;
+    }
+}
+
+// check that each op works as intended in a simple context
+static bool ndv_check_op(const ndv_setup_t* s, ndv_op_t op, bool expect_log) {
+    ndv_state_t state = {0};
+    reset_log_items();
+    ndv_apply_op(s, op, &state);
+    return (num_log_called > 0) == expect_log;
+}
+
+// returns number of failed sequences
+static int ndv_run_sequences(const ndv_setup_t* s, const sg_pass* pass, const ndv_op_t* ops, int num_ops) {
+    int num_tail_seqs = 1;
+    for (int i = 0; i < NDV_SEQ_LEN; i++) {
+        num_tail_seqs *= num_ops;
+    }
+    const ndv_op_t first_ops[2] = { NDV_PIP_OK, NDV_PIP_ERR };
+    int num_failed = 0;
+    for (int seq_idx = 0; seq_idx < 2 * num_tail_seqs; seq_idx++) {
+        ndv_op_t seq[1 + NDV_SEQ_LEN];
+        seq[0] = first_ops[seq_idx / num_tail_seqs];
+        int rem = seq_idx % num_tail_seqs;
+        for (int i = 0; i < NDV_SEQ_LEN; i++) {
+            seq[1 + i] = ops[rem % num_ops];
+            rem /= num_ops;
+        }
+        ndv_state_t state = {0};
+        int fail_idx = -1;
+        bool fail_expected = false;
+        sg_begin_pass(pass);
+        for (int i = 0; i < (1 + NDV_SEQ_LEN); i++) {
+            if (ndv_is_draw_op(seq[i]) && (fail_idx < 0)) {
+                const bool expected = state.pip && state.bnd && state.ub0 && state.ubn;
+                if (ndv_next_draw_enabled() != expected) {
+                    fail_idx = i;
+                    fail_expected = expected;
+                }
+            }
+            ndv_apply_op(s, seq[i], &state);
+        }
+        sg_end_pass();
+        sg_commit();
+        if (fail_idx >= 0) {
+            if (num_failed < NDV_MAX_PRINTED_FAILURES) {
+                printf("FAILED:");
+                for (int i = 0; i < (1 + NDV_SEQ_LEN); i++) {
+                    printf(" %s", ndv_op_names[seq[i]]);
+                }
+                printf(" => op %d (%s) expected %s\n", fail_idx, ndv_op_names[seq[fail_idx]], fail_expected ? "enabled" : "disabled");
+            }
+            num_failed++;
+        }
+    }
+    if (num_failed > 0) {
+        printf("%d of %d sequences failed\n", num_failed, 2 * num_tail_seqs);
+    }
+    return num_failed;
+}
+
+UTEST(sokol_gfx, next_draw_valid_render_pass) {
+    setup_with_compute(&(sg_desc){0});
+    const ndv_setup_t s = ndv_create_render_setup();
+    T(sg_query_pipeline_state(s.pip_ok) == SG_RESOURCESTATE_VALID);
+    T(sg_query_pipeline_state(s.pip_err) == SG_RESOURCESTATE_FAILED);
+    T(num_log_called == 0);
+
+    // the error ops must cause validation errors, the other ops not
+    sg_begin_pass(ndv_render_pass());
+    T(ndv_check_op(&s, NDV_PIP_OK, false));
+    T(ndv_check_op(&s, NDV_BND_OK, false));
+    T(ndv_check_op(&s, NDV_UB0_OK, false));
+    T(ndv_check_op(&s, NDV_UBN_OK, false));
+    T(ndv_check_op(&s, NDV_DRAW, false));
+    T(ndv_check_op(&s, NDV_DRAW_EX, false));
+    T(ndv_check_op(&s, NDV_BND_INVRES, false));
+    T(ndv_check_op(&s, NDV_BND_ERR, true));
+    T(ndv_check_op(&s, NDV_UB0_ERR, true));
+    T(ndv_check_op(&s, NDV_UBN_ERR, true));
+    T(ndv_check_op(&s, NDV_PIP_ERR, true));
+    sg_end_pass();
+    sg_commit();
+
+    const ndv_op_t ops[] = {
+        NDV_PIP_OK, NDV_PIP_ERR,
+        NDV_BND_OK, NDV_BND_ERR, NDV_BND_INVRES,
+        NDV_UB0_OK, NDV_UB0_ERR,
+        NDV_UBN_OK, NDV_UBN_ERR,
+        NDV_DRAW, NDV_DRAW_EX,
+    };
+    const int num_failed = ndv_run_sequences(&s, ndv_render_pass(), ops, (int)(sizeof(ops) / sizeof(ops[0])));
+    T(num_failed == 0);
+    sg_shutdown();
+}
+
+UTEST(sokol_gfx, next_draw_valid_compute_pass) {
+    setup_with_compute(&(sg_desc){0});
+    const ndv_setup_t s = ndv_create_compute_setup();
+    T(sg_query_pipeline_state(s.pip_ok) == SG_RESOURCESTATE_VALID);
+    T(sg_query_pipeline_state(s.pip_err) == SG_RESOURCESTATE_FAILED);
+    T(num_log_called == 0);
+
+    // the error ops must cause validation errors, the other ops not
+    sg_begin_pass(ndv_compute_pass());
+    T(ndv_check_op(&s, NDV_PIP_OK, false));
+    T(ndv_check_op(&s, NDV_BND_OK, false));
+    T(ndv_check_op(&s, NDV_UB0_OK, false));
+    T(ndv_check_op(&s, NDV_UBN_OK, false));
+    T(ndv_check_op(&s, NDV_DISPATCH, false));
+    T(ndv_check_op(&s, NDV_BND_INVRES, false));
+    T(ndv_check_op(&s, NDV_BND_ERR, true));
+    T(ndv_check_op(&s, NDV_UB0_ERR, true));
+    T(ndv_check_op(&s, NDV_UBN_ERR, true));
+    T(ndv_check_op(&s, NDV_PIP_ERR, true));
+    sg_end_pass();
+    sg_commit();
+
+    const ndv_op_t ops[] = {
+        NDV_PIP_OK, NDV_PIP_ERR,
+        NDV_BND_OK, NDV_BND_ERR, NDV_BND_INVRES,
+        NDV_UB0_OK, NDV_UB0_ERR,
+        NDV_UBN_OK, NDV_UBN_ERR,
+        NDV_DISPATCH,
+    };
+    const int num_failed = ndv_run_sequences(&s, ndv_compute_pass(), ops, (int)(sizeof(ops) / sizeof(ops[0])));
+    T(num_failed == 0);
+    sg_shutdown();
+}
+
+// sg_draw_indirect() tests
+typedef struct {
+    sg_buffer vbuf;
+    sg_buffer ibuf;
+    sg_buffer indirect_buf;     // 32 bytes, usage.indirect_buffer
+    sg_pipeline pip;            // non-indexed, 16 bytes per indirect item
+    sg_pipeline indexed_pip;    // indexed, 20 bytes per indirect item
+} draw_indirect_setup_t;
+
+static draw_indirect_setup_t create_draw_indirect_setup(void) {
+    draw_indirect_setup_t s = {0};
+    const float vertices[12] = {0};
+    const uint16_t indices[4] = {0};
+    const uint32_t args[8] = {0};
+    s.vbuf = sg_make_buffer(&(sg_buffer_desc){ .data = SG_RANGE(vertices) });
+    s.ibuf = sg_make_buffer(&(sg_buffer_desc){ .usage.index_buffer = true, .data = SG_RANGE(indices) });
+    s.indirect_buf = sg_make_buffer(&(sg_buffer_desc){ .usage.indirect_buffer = true, .data = SG_RANGE(args) });
+    s.pip = sg_make_pipeline(&(sg_pipeline_desc){
+        .shader = sg_make_shader(&(sg_shader_desc){0}),
+        .layout.attrs[0].format = SG_VERTEXFORMAT_FLOAT3,
+    });
+    s.indexed_pip = sg_make_pipeline(&(sg_pipeline_desc){
+        .shader = sg_make_shader(&(sg_shader_desc){0}),
+        .layout.attrs[0].format = SG_VERTEXFORMAT_FLOAT3,
+        .index_type = SG_INDEXTYPE_UINT16,
+    });
+    return s;
+}
+
+static void apply_draw_indirect(const draw_indirect_setup_t* s, bool indexed) {
+    if (indexed) {
+        sg_apply_pipeline(s->indexed_pip);
+        sg_apply_bindings(&(sg_bindings){ .vertex_buffers[0] = s->vbuf, .index_buffer = s->ibuf });
+    } else {
+        sg_apply_pipeline(s->pip);
+        sg_apply_bindings(&(sg_bindings){ .vertex_buffers[0] = s->vbuf });
+    }
+}
+
+UTEST(sokol_gfx, draw_indirect_setup_valid) {
+    setup_with_compute(&(sg_desc){0});
+    const draw_indirect_setup_t s = create_draw_indirect_setup();
+    T(sg_query_buffer_state(s.vbuf) == SG_RESOURCESTATE_VALID);
+    T(sg_query_buffer_state(s.ibuf) == SG_RESOURCESTATE_VALID);
+    T(sg_query_buffer_state(s.indirect_buf) == SG_RESOURCESTATE_VALID);
+    T(sg_query_pipeline_state(s.pip) == SG_RESOURCESTATE_VALID);
+    T(sg_query_pipeline_state(s.indexed_pip) == SG_RESOURCESTATE_VALID);
+    T(num_log_called == 0);
+    sg_shutdown();
+}
+
+// valid offsets up to the last item in the buffer, non-indexed and indexed
+UTEST(sokol_gfx, draw_indirect_ok) {
+    setup_with_compute(&(sg_desc){0});
+    const draw_indirect_setup_t s = create_draw_indirect_setup();
+    sg_begin_pass(ndv_render_pass());
+    apply_draw_indirect(&s, false);
+    sg_draw_indirect(s.indirect_buf, 0);
+    sg_draw_indirect(s.indirect_buf, 16);   // 16 + 16 == 32
+    apply_draw_indirect(&s, true);
+    sg_draw_indirect(s.indirect_buf, 0);
+    sg_draw_indirect(s.indirect_buf, 12);   // 12 + 20 == 32
+    sg_end_pass();
+    T(sg_query_stats().cur_frame.num_draw_indirect == 4);
+    sg_commit();
+    T(num_log_called == 0);
+    sg_shutdown();
+}
+
+UTEST(sokol_gfx, draw_indirect_offset_range) {
+    setup_with_compute(&(sg_desc){0});
+    const draw_indirect_setup_t s = create_draw_indirect_setup();
+    sg_begin_pass(ndv_render_pass());
+    apply_draw_indirect(&s, false);
+    reset_log_items();
+    sg_draw_indirect(s.indirect_buf, 20);   // 20 + 16 > 32
+    T(log_items[0] == SG_LOGITEM_VALIDATE_DRAW_INDIRECT_OFFSET_RANGE);
+    T(log_items[1] == SG_LOGITEM_VALIDATION_FAILED);
+    T(num_log_called == 2);
+    sg_end_pass();
+    sg_commit();
+    sg_shutdown();
+}
+
+// indexed draws use the larger sg_draw_indirect_indexed_args item size
+UTEST(sokol_gfx, draw_indirect_indexed_offset_range) {
+    setup_with_compute(&(sg_desc){0});
+    const draw_indirect_setup_t s = create_draw_indirect_setup();
+    sg_begin_pass(ndv_render_pass());
+    apply_draw_indirect(&s, true);
+    reset_log_items();
+    sg_draw_indirect(s.indirect_buf, 16);   // 16 + 20 > 32 (ok for non-indexed)
+    T(log_items[0] == SG_LOGITEM_VALIDATE_DRAW_INDIRECT_OFFSET_RANGE);
+    T(log_items[1] == SG_LOGITEM_VALIDATION_FAILED);
+    T(num_log_called == 2);
+    sg_end_pass();
+    sg_commit();
+    sg_shutdown();
+}
+
+// indexed indirect draws with an index buffer offset need sg_features.draw_indirect_index_buffer_offset
+UTEST(sokol_gfx, draw_indirect_index_buffer_offset_not_supported) {
+    setup_with_compute(&(sg_desc){0});
+    _sg.features.draw_indirect_index_buffer_offset = false;
+    const draw_indirect_setup_t s = create_draw_indirect_setup();
+    sg_begin_pass(ndv_render_pass());
+    sg_apply_pipeline(s.indexed_pip);
+    sg_apply_bindings(&(sg_bindings){ .vertex_buffers[0] = s.vbuf, .index_buffer = s.ibuf, .index_buffer_offset = 4 });
+    // direct draws are not affected
+    reset_log_items();
+    sg_draw(0, 2, 1);
+    T(num_log_called == 0);
+    sg_draw_indirect(s.indirect_buf, 0);
+    T(log_items[0] == SG_LOGITEM_VALIDATE_DRAW_INDIRECT_INDEX_BUFFER_OFFSET);
+    T(log_items[1] == SG_LOGITEM_VALIDATION_FAILED);
+    T(num_log_called == 2);
+    // the same draw without index buffer offset is ok
+    sg_apply_bindings(&(sg_bindings){ .vertex_buffers[0] = s.vbuf, .index_buffer = s.ibuf });
+    reset_log_items();
+    sg_draw_indirect(s.indirect_buf, 0);
+    T(num_log_called == 0);
+    sg_end_pass();
+    sg_commit();
+    sg_shutdown();
+}
+
+UTEST(sokol_gfx, draw_indirect_index_buffer_offset_supported) {
+    setup_with_compute(&(sg_desc){0});
+    _sg.features.draw_indirect_index_buffer_offset = true;
+    const draw_indirect_setup_t s = create_draw_indirect_setup();
+    sg_begin_pass(ndv_render_pass());
+    sg_apply_pipeline(s.indexed_pip);
+    sg_apply_bindings(&(sg_bindings){ .vertex_buffers[0] = s.vbuf, .index_buffer = s.ibuf, .index_buffer_offset = 4 });
+    reset_log_items();
+    sg_draw_indirect(s.indirect_buf, 0);
+    T(num_log_called == 0);
+    sg_end_pass();
+    sg_commit();
+    sg_shutdown();
+}
+
+// the index buffer offset is ignored for non-indexed indirect draws
+UTEST(sokol_gfx, draw_indirect_index_buffer_offset_non_indexed) {
+    setup_with_compute(&(sg_desc){0});
+    _sg.features.draw_indirect_index_buffer_offset = false;
+    const draw_indirect_setup_t s = create_draw_indirect_setup();
+    sg_begin_pass(ndv_render_pass());
+    sg_apply_pipeline(s.pip);
+    sg_apply_bindings(&(sg_bindings){ .vertex_buffers[0] = s.vbuf, .index_buffer_offset = 4 });
+    reset_log_items();
+    sg_draw_indirect(s.indirect_buf, 0);
+    T(num_log_called == 0);
+    sg_end_pass();
+    sg_commit();
+    sg_shutdown();
+}
+
+// sg_apply_pipeline() resets the recorded index buffer offset
+UTEST(sokol_gfx, draw_indirect_index_buffer_offset_reset_by_apply_pipeline) {
+    setup_with_compute(&(sg_desc){0});
+    _sg.features.draw_indirect_index_buffer_offset = false;
+    const draw_indirect_setup_t s = create_draw_indirect_setup();
+    sg_begin_pass(ndv_render_pass());
+    sg_apply_pipeline(s.indexed_pip);
+    sg_apply_bindings(&(sg_bindings){ .vertex_buffers[0] = s.vbuf, .index_buffer = s.ibuf, .index_buffer_offset = 4 });
+    // no sg_apply_bindings() after the 2nd sg_apply_pipeline(): only the missing bindings are reported
+    sg_apply_pipeline(s.indexed_pip);
+    reset_log_items();
+    sg_draw_indirect(s.indirect_buf, 0);
+    T(log_items[0] == SG_LOGITEM_VALIDATE_DRAW_INDIRECT_REQUIRED_BINDINGS_OR_UNIFORMS_MISSING);
+    T(log_items[1] == SG_LOGITEM_VALIDATION_FAILED);
+    T(num_log_called == 2);
+    sg_end_pass();
+    sg_commit();
+    sg_shutdown();
+}
+
+// negative offsets must only report OFFSET_RANGE (no OFFSET_MULTIPLE_4, no assert)
+UTEST(sokol_gfx, draw_indirect_offset_negative) {
+    setup_with_compute(&(sg_desc){0});
+    const draw_indirect_setup_t s = create_draw_indirect_setup();
+    sg_begin_pass(ndv_render_pass());
+    apply_draw_indirect(&s, false);
+    reset_log_items();
+    sg_draw_indirect(s.indirect_buf, -4);
+    T(log_items[0] == SG_LOGITEM_VALIDATE_DRAW_INDIRECT_OFFSET_RANGE);
+    T(log_items[1] == SG_LOGITEM_VALIDATION_FAILED);
+    T(num_log_called == 2);
+    reset_log_items();
+    sg_draw_indirect(s.indirect_buf, -2);
+    T(log_items[0] == SG_LOGITEM_VALIDATE_DRAW_INDIRECT_OFFSET_RANGE);
+    T(log_items[1] == SG_LOGITEM_VALIDATION_FAILED);
+    T(num_log_called == 2);
+    sg_end_pass();
+    sg_commit();
+    sg_shutdown();
+}
+
+// very large offsets must not overflow in the range check
+UTEST(sokol_gfx, draw_indirect_offset_large) {
+    setup_with_compute(&(sg_desc){0});
+    const draw_indirect_setup_t s = create_draw_indirect_setup();
+    sg_begin_pass(ndv_render_pass());
+    apply_draw_indirect(&s, true);
+    reset_log_items();
+    sg_draw_indirect(s.indirect_buf, INT_MAX - 3);  // multiple of 4
+    T(log_items[0] == SG_LOGITEM_VALIDATE_DRAW_INDIRECT_OFFSET_RANGE);
+    T(log_items[1] == SG_LOGITEM_VALIDATION_FAILED);
+    T(num_log_called == 2);
+    sg_end_pass();
+    sg_commit();
+    sg_shutdown();
+}
+
+UTEST(sokol_gfx, draw_indirect_offset_multiple_4) {
+    setup_with_compute(&(sg_desc){0});
+    const draw_indirect_setup_t s = create_draw_indirect_setup();
+    sg_begin_pass(ndv_render_pass());
+    apply_draw_indirect(&s, false);
+    reset_log_items();
+    sg_draw_indirect(s.indirect_buf, 2);
+    T(log_items[0] == SG_LOGITEM_VALIDATE_DRAW_INDIRECT_OFFSET_MULTIPLE_4);
+    T(log_items[1] == SG_LOGITEM_VALIDATION_FAILED);
+    T(num_log_called == 2);
+    sg_end_pass();
+    sg_commit();
+    sg_shutdown();
+}
+
+UTEST(sokol_gfx, draw_indirect_buffer_usage) {
+    setup_with_compute(&(sg_desc){0});
+    const draw_indirect_setup_t s = create_draw_indirect_setup();
+    sg_begin_pass(ndv_render_pass());
+    apply_draw_indirect(&s, false);
+    reset_log_items();
+    sg_draw_indirect(s.vbuf, 0);
+    T(log_items[0] == SG_LOGITEM_VALIDATE_DRAW_INDIRECT_BUFFER_USAGE);
+    T(log_items[1] == SG_LOGITEM_VALIDATION_FAILED);
+    T(num_log_called == 2);
+    sg_end_pass();
+    sg_commit();
+    sg_shutdown();
+}
+
+UTEST(sokol_gfx, draw_indirect_required_bindings_missing) {
+    setup_with_compute(&(sg_desc){0});
+    const draw_indirect_setup_t s = create_draw_indirect_setup();
+    sg_begin_pass(ndv_render_pass());
+    sg_apply_pipeline(s.pip);
+    reset_log_items();
+    sg_draw_indirect(s.indirect_buf, 0);
+    T(log_items[0] == SG_LOGITEM_VALIDATE_DRAW_INDIRECT_REQUIRED_BINDINGS_OR_UNIFORMS_MISSING);
+    T(log_items[1] == SG_LOGITEM_VALIDATION_FAILED);
+    T(num_log_called == 2);
+    sg_end_pass();
+    sg_commit();
+    sg_shutdown();
+}
+
+UTEST(sokol_gfx, draw_indirect_write_buffer_transient_missing) {
+    setup_with_compute(&(sg_desc){0});
+    const draw_indirect_setup_t s = create_draw_indirect_setup();
+    sg_buffer buf = create_write_transient_test_buffer();
+    sg_pipeline pip = create_write_transient_test_pipeline();
+    sg_begin_pass(ndv_render_pass());
+    sg_apply_pipeline(pip);
+    sg_apply_bindings(&(sg_bindings){ .vertex_buffers[0] = buf });
+    reset_log_items();
+    sg_draw_indirect(s.indirect_buf, 0);
+    T(log_items[0] == SG_LOGITEM_VALIDATE_DRAW_INDIRECT_WRITE_BUFFER_TRANSIENT_MISSING);
+    T(log_items[1] == SG_LOGITEM_VALIDATION_FAILED);
+    T(num_log_called == 2);
+    sg_end_pass();
+    sg_commit();
+    sg_shutdown();
+}
+
+// a destroyed indirect buffer is an error, but not a validation error
+UTEST(sokol_gfx, draw_indirect_buffer_alive) {
+    setup_with_compute(&(sg_desc){0});
+    const draw_indirect_setup_t s = create_draw_indirect_setup();
+    sg_destroy_buffer(s.indirect_buf);
+    sg_begin_pass(ndv_render_pass());
+    apply_draw_indirect(&s, false);
+    reset_log_items();
+    sg_draw_indirect(s.indirect_buf, 0);
+    T(log_items[0] == SG_LOGITEM_DRAW_INDIRECT_BUFFER_ALIVE);
+    T(num_log_called == 1);
+    sg_end_pass();
+    sg_commit();
+    sg_shutdown();
+}
+
+// an indirect buffer in failed state silently skips the draw
+UTEST(sokol_gfx, draw_indirect_buffer_failed_silent) {
+    setup_with_compute(&(sg_desc){0});
+    const draw_indirect_setup_t s = create_draw_indirect_setup();
+    sg_buffer failed_buf = sg_alloc_buffer();
+    sg_fail_buffer(failed_buf);
+    sg_begin_pass(ndv_render_pass());
+    apply_draw_indirect(&s, false);
+    reset_log_items();
+    sg_draw_indirect(failed_buf, 0);
+    T(num_log_called == 0);
+    sg_end_pass();
+    sg_commit();
+    sg_shutdown();
+}
+
+// when the draw is skipped (here: failed vertex buffer), no buffer checks run
+UTEST(sokol_gfx, draw_indirect_skipdraw_silent) {
+    setup_with_compute(&(sg_desc){0});
+    const draw_indirect_setup_t s = create_draw_indirect_setup();
+    sg_buffer failed_vbuf = sg_alloc_buffer();
+    sg_fail_buffer(failed_vbuf);
+    sg_destroy_buffer(s.indirect_buf);
+    sg_begin_pass(ndv_render_pass());
+    sg_apply_pipeline(s.pip);
+    sg_apply_bindings(&(sg_bindings){ .vertex_buffers[0] = failed_vbuf });
+    reset_log_items();
+    sg_draw_indirect(s.indirect_buf, 0);
+    T(num_log_called == 0);
+    sg_end_pass();
+    sg_commit();
+    sg_shutdown();
+}
+
+// outside a pass the draw is silently skipped
+UTEST(sokol_gfx, draw_indirect_outside_pass_silent) {
+    setup_with_compute(&(sg_desc){0});
+    const draw_indirect_setup_t s = create_draw_indirect_setup();
+    reset_log_items();
+    sg_draw_indirect(s.indirect_buf, 0);
+    T(num_log_called == 0);
+    sg_shutdown();
+}
+
+// sg_dispatch_indirect() tests
+typedef struct {
+    sg_buffer indirect_buf;     // 16 bytes, usage.indirect_buffer + usage.storage_buffer
+    sg_view indirect_view;      // storage buffer view on indirect_buf
+    sg_buffer sbuf;             // storage buffer without usage.indirect_buffer
+    sg_view sbuf_view;          // storage buffer view on sbuf
+    sg_pipeline pip;            // compute, views[0]: readonly
+    sg_pipeline rw_pip;         // compute, views[0]: read/write
+} dispatch_indirect_setup_t;
+
+static dispatch_indirect_setup_t create_dispatch_indirect_setup(void) {
+    dispatch_indirect_setup_t s = {0};
+    s.indirect_buf = sg_make_buffer(&(sg_buffer_desc){
+        .usage = { .indirect_buffer = true, .storage_buffer = true },
+        .size = 16,
+    });
+    s.indirect_view = sg_make_view(&(sg_view_desc){ .storage_buffer.buffer = s.indirect_buf });
+    s.sbuf = sg_make_buffer(&(sg_buffer_desc){ .usage.storage_buffer = true, .size = 64 });
+    s.sbuf_view = sg_make_view(&(sg_view_desc){ .storage_buffer.buffer = s.sbuf });
+    s.pip = sg_make_pipeline(&(sg_pipeline_desc){
+        .compute = true,
+        .shader = sg_make_shader(&(sg_shader_desc){
+            .compute_func.source = "cs",
+            .views[0].storage_buffer = { .stage = SG_SHADERSTAGE_COMPUTE, .readonly = true },
+        }),
+    });
+    s.rw_pip = sg_make_pipeline(&(sg_pipeline_desc){
+        .compute = true,
+        .shader = sg_make_shader(&(sg_shader_desc){
+            .compute_func.source = "cs",
+            .views[0].storage_buffer = { .stage = SG_SHADERSTAGE_COMPUTE, .readonly = false },
+        }),
+    });
+    return s;
+}
+
+static void apply_dispatch_indirect(const dispatch_indirect_setup_t* s) {
+    sg_apply_pipeline(s->pip);
+    sg_apply_bindings(&(sg_bindings){ .views[0] = s->sbuf_view });
+}
+
+UTEST(sokol_gfx, dispatch_indirect_setup_valid) {
+    setup_with_compute(&(sg_desc){0});
+    const dispatch_indirect_setup_t s = create_dispatch_indirect_setup();
+    T(sg_query_buffer_state(s.indirect_buf) == SG_RESOURCESTATE_VALID);
+    T(sg_query_view_state(s.indirect_view) == SG_RESOURCESTATE_VALID);
+    T(sg_query_buffer_state(s.sbuf) == SG_RESOURCESTATE_VALID);
+    T(sg_query_view_state(s.sbuf_view) == SG_RESOURCESTATE_VALID);
+    T(sg_query_pipeline_state(s.pip) == SG_RESOURCESTATE_VALID);
+    T(sg_query_pipeline_state(s.rw_pip) == SG_RESOURCESTATE_VALID);
+    T(num_log_called == 0);
+    sg_shutdown();
+}
+
+UTEST(sokol_gfx, dispatch_indirect_ok) {
+    setup_with_compute(&(sg_desc){0});
+    const dispatch_indirect_setup_t s = create_dispatch_indirect_setup();
+    sg_begin_pass(ndv_compute_pass());
+    apply_dispatch_indirect(&s);
+    sg_dispatch_indirect(s.indirect_buf, 0);
+    sg_dispatch_indirect(s.indirect_buf, 4);    // 4 + 12 == 16
+    sg_end_pass();
+    T(sg_query_stats().cur_frame.num_dispatch_indirect == 2);
+    sg_commit();
+    T(num_log_called == 0);
+    sg_shutdown();
+}
+
+// a compute shader writes the dispatch args, a following dispatch reads them
+UTEST(sokol_gfx, dispatch_indirect_after_storage_write_ok) {
+    setup_with_compute(&(sg_desc){0});
+    const dispatch_indirect_setup_t s = create_dispatch_indirect_setup();
+    sg_begin_pass(ndv_compute_pass());
+    sg_apply_pipeline(s.rw_pip);
+    sg_apply_bindings(&(sg_bindings){ .views[0] = s.indirect_view });
+    sg_dispatch(1, 1, 1);
+    apply_dispatch_indirect(&s);
+    sg_dispatch_indirect(s.indirect_buf, 0);
+    sg_end_pass();
+    sg_commit();
+    T(num_log_called == 0);
+    sg_shutdown();
+}
+
+UTEST(sokol_gfx, dispatch_indirect_offset_range) {
+    setup_with_compute(&(sg_desc){0});
+    const dispatch_indirect_setup_t s = create_dispatch_indirect_setup();
+    sg_begin_pass(ndv_compute_pass());
+    apply_dispatch_indirect(&s);
+    reset_log_items();
+    sg_dispatch_indirect(s.indirect_buf, 8);    // 8 + 12 > 16
+    T(log_items[0] == SG_LOGITEM_VALIDATE_DISPATCH_INDIRECT_OFFSET_RANGE);
+    T(log_items[1] == SG_LOGITEM_VALIDATION_FAILED);
+    T(num_log_called == 2);
+    sg_end_pass();
+    sg_commit();
+    sg_shutdown();
+}
+
+// negative offsets must only report OFFSET_RANGE (no OFFSET_MULTIPLE_4, no assert)
+UTEST(sokol_gfx, dispatch_indirect_offset_negative) {
+    setup_with_compute(&(sg_desc){0});
+    const dispatch_indirect_setup_t s = create_dispatch_indirect_setup();
+    sg_begin_pass(ndv_compute_pass());
+    apply_dispatch_indirect(&s);
+    reset_log_items();
+    sg_dispatch_indirect(s.indirect_buf, -4);
+    T(log_items[0] == SG_LOGITEM_VALIDATE_DISPATCH_INDIRECT_OFFSET_RANGE);
+    T(log_items[1] == SG_LOGITEM_VALIDATION_FAILED);
+    T(num_log_called == 2);
+    reset_log_items();
+    sg_dispatch_indirect(s.indirect_buf, -2);
+    T(log_items[0] == SG_LOGITEM_VALIDATE_DISPATCH_INDIRECT_OFFSET_RANGE);
+    T(log_items[1] == SG_LOGITEM_VALIDATION_FAILED);
+    T(num_log_called == 2);
+    sg_end_pass();
+    sg_commit();
+    sg_shutdown();
+}
+
+// very large offsets must not overflow in the range check
+UTEST(sokol_gfx, dispatch_indirect_offset_large) {
+    setup_with_compute(&(sg_desc){0});
+    const dispatch_indirect_setup_t s = create_dispatch_indirect_setup();
+    sg_begin_pass(ndv_compute_pass());
+    apply_dispatch_indirect(&s);
+    reset_log_items();
+    sg_dispatch_indirect(s.indirect_buf, INT_MAX - 3);  // multiple of 4
+    T(log_items[0] == SG_LOGITEM_VALIDATE_DISPATCH_INDIRECT_OFFSET_RANGE);
+    T(log_items[1] == SG_LOGITEM_VALIDATION_FAILED);
+    T(num_log_called == 2);
+    sg_end_pass();
+    sg_commit();
+    sg_shutdown();
+}
+
+UTEST(sokol_gfx, dispatch_indirect_offset_multiple_4) {
+    setup_with_compute(&(sg_desc){0});
+    const dispatch_indirect_setup_t s = create_dispatch_indirect_setup();
+    sg_begin_pass(ndv_compute_pass());
+    apply_dispatch_indirect(&s);
+    reset_log_items();
+    sg_dispatch_indirect(s.indirect_buf, 2);
+    T(log_items[0] == SG_LOGITEM_VALIDATE_DISPATCH_INDIRECT_OFFSET_MULTIPLE_4);
+    T(log_items[1] == SG_LOGITEM_VALIDATION_FAILED);
+    T(num_log_called == 2);
+    sg_end_pass();
+    sg_commit();
+    sg_shutdown();
+}
+
+UTEST(sokol_gfx, dispatch_indirect_buffer_usage) {
+    setup_with_compute(&(sg_desc){0});
+    const dispatch_indirect_setup_t s = create_dispatch_indirect_setup();
+    sg_begin_pass(ndv_compute_pass());
+    apply_dispatch_indirect(&s);
+    reset_log_items();
+    sg_dispatch_indirect(s.sbuf, 0);
+    T(log_items[0] == SG_LOGITEM_VALIDATE_DISPATCH_INDIRECT_BUFFER_USAGE);
+    T(log_items[1] == SG_LOGITEM_VALIDATION_FAILED);
+    T(num_log_called == 2);
+    sg_end_pass();
+    sg_commit();
+    sg_shutdown();
+}
+
+UTEST(sokol_gfx, draw_indirect_renderpass_expected) {
+    setup_with_compute(&(sg_desc){0});
+    const draw_indirect_setup_t s = create_draw_indirect_setup();
+    const dispatch_indirect_setup_t cs = create_dispatch_indirect_setup();
+    sg_begin_pass(ndv_compute_pass());
+    // without an applied pipeline the draw is silently skipped before validation
+    apply_dispatch_indirect(&cs);
+    reset_log_items();
+    sg_draw_indirect(s.indirect_buf, 0);
+    T(log_items[0] == SG_LOGITEM_VALIDATE_DRAW_INDIRECT_RENDERPASS_EXPECTED);
+    T(log_items[1] == SG_LOGITEM_VALIDATION_FAILED);
+    T(num_log_called == 2);
+    sg_end_pass();
+    sg_commit();
+    sg_shutdown();
+}
+
+UTEST(sokol_gfx, dispatch_indirect_computepass_expected) {
+    setup_with_compute(&(sg_desc){0});
+    const dispatch_indirect_setup_t s = create_dispatch_indirect_setup();
+    const draw_indirect_setup_t ds = create_draw_indirect_setup();
+    sg_begin_pass(ndv_render_pass());
+    // without an applied pipeline the dispatch is silently skipped before validation
+    apply_draw_indirect(&ds, false);
+    reset_log_items();
+    sg_dispatch_indirect(s.indirect_buf, 0);
+    T(log_items[0] == SG_LOGITEM_VALIDATE_DISPATCH_INDIRECT_COMPUTEPASS_EXPECTED);
+    T(log_items[1] == SG_LOGITEM_VALIDATION_FAILED);
+    T(num_log_called == 2);
+    sg_end_pass();
+    sg_commit();
+    sg_shutdown();
+}
+
+UTEST(sokol_gfx, dispatch_indirect_required_bindings_missing) {
+    setup_with_compute(&(sg_desc){0});
+    const dispatch_indirect_setup_t s = create_dispatch_indirect_setup();
+    sg_begin_pass(ndv_compute_pass());
+    sg_apply_pipeline(s.pip);
+    reset_log_items();
+    sg_dispatch_indirect(s.indirect_buf, 0);
+    T(log_items[0] == SG_LOGITEM_VALIDATE_DISPATCH_INDIRECT_REQUIRED_BINDINGS_OR_UNIFORMS_MISSING);
+    T(log_items[1] == SG_LOGITEM_VALIDATION_FAILED);
+    T(num_log_called == 2);
+    sg_end_pass();
+    sg_commit();
+    sg_shutdown();
+}
+
+// the indirect buffer cannot be written by the same dispatch
+UTEST(sokol_gfx, dispatch_indirect_buffer_vs_sbview_readwrite) {
+    setup_with_compute(&(sg_desc){0});
+    const dispatch_indirect_setup_t s = create_dispatch_indirect_setup();
+    sg_begin_pass(ndv_compute_pass());
+    sg_apply_pipeline(s.rw_pip);
+    sg_apply_bindings(&(sg_bindings){ .views[0] = s.indirect_view });
+    reset_log_items();
+    sg_dispatch_indirect(s.indirect_buf, 0);
+    T(log_items[0] == SG_LOGITEM_VALIDATE_DISPATCH_INDIRECT_BUFFER_VS_SBVIEW_READWRITE);
+    T(log_items[1] == SG_LOGITEM_VALIDATION_FAILED);
+    T(num_log_called == 2);
+    sg_end_pass();
+    sg_commit();
+    sg_shutdown();
+}
+
+// the read/write binding is still active after a plain dispatch
+UTEST(sokol_gfx, dispatch_indirect_buffer_vs_sbview_readwrite_after_dispatch) {
+    setup_with_compute(&(sg_desc){0});
+    const dispatch_indirect_setup_t s = create_dispatch_indirect_setup();
+    sg_begin_pass(ndv_compute_pass());
+    sg_apply_pipeline(s.rw_pip);
+    sg_apply_bindings(&(sg_bindings){ .views[0] = s.indirect_view });
+    sg_dispatch(1, 1, 1);
+    reset_log_items();
+    sg_dispatch_indirect(s.indirect_buf, 0);
+    T(log_items[0] == SG_LOGITEM_VALIDATE_DISPATCH_INDIRECT_BUFFER_VS_SBVIEW_READWRITE);
+    T(log_items[1] == SG_LOGITEM_VALIDATION_FAILED);
+    T(num_log_called == 2);
+    sg_end_pass();
+    sg_commit();
+    sg_shutdown();
+}
+
+// a readonly storage binding of the indirect buffer is allowed
+UTEST(sokol_gfx, dispatch_indirect_buffer_vs_sbview_readonly_ok) {
+    setup_with_compute(&(sg_desc){0});
+    const dispatch_indirect_setup_t s = create_dispatch_indirect_setup();
+    sg_begin_pass(ndv_compute_pass());
+    sg_apply_pipeline(s.pip);
+    sg_apply_bindings(&(sg_bindings){ .views[0] = s.indirect_view });
+    sg_dispatch_indirect(s.indirect_buf, 0);
+    sg_end_pass();
+    sg_commit();
+    T(num_log_called == 0);
+    sg_shutdown();
+}
+
+// a read/write binding of another buffer is allowed
+UTEST(sokol_gfx, dispatch_indirect_other_sbview_readwrite_ok) {
+    setup_with_compute(&(sg_desc){0});
+    const dispatch_indirect_setup_t s = create_dispatch_indirect_setup();
+    sg_begin_pass(ndv_compute_pass());
+    sg_apply_pipeline(s.rw_pip);
+    sg_apply_bindings(&(sg_bindings){ .views[0] = s.sbuf_view });
+    sg_dispatch_indirect(s.indirect_buf, 0);
+    sg_end_pass();
+    sg_commit();
+    T(num_log_called == 0);
+    sg_shutdown();
+}
+
+// after a new pipeline without bindings, the old read/write binding doesn't count
+UTEST(sokol_gfx, dispatch_indirect_after_storage_write_new_pipeline_ok) {
+    setup_with_compute(&(sg_desc){0});
+    const dispatch_indirect_setup_t s = create_dispatch_indirect_setup();
+    sg_pipeline nobind_pip = sg_make_pipeline(&(sg_pipeline_desc){
+        .compute = true,
+        .shader = sg_make_shader(&(sg_shader_desc){ .compute_func.source = "cs" }),
+    });
+    sg_begin_pass(ndv_compute_pass());
+    sg_apply_pipeline(s.rw_pip);
+    sg_apply_bindings(&(sg_bindings){ .views[0] = s.indirect_view });
+    sg_dispatch(1, 1, 1);
+    sg_apply_pipeline(nobind_pip);
+    sg_dispatch_indirect(s.indirect_buf, 0);
+    sg_end_pass();
+    T(sg_query_stats().cur_frame.num_dispatch_indirect == 1);
+    sg_commit();
+    T(num_log_called == 0);
+    sg_shutdown();
+}
+
+// the read/write binding doesn't carry over into the next compute pass
+UTEST(sokol_gfx, dispatch_indirect_after_storage_write_next_pass_ok) {
+    setup_with_compute(&(sg_desc){0});
+    const dispatch_indirect_setup_t s = create_dispatch_indirect_setup();
+    sg_begin_pass(ndv_compute_pass());
+    sg_apply_pipeline(s.rw_pip);
+    sg_apply_bindings(&(sg_bindings){ .views[0] = s.indirect_view });
+    sg_dispatch(1, 1, 1);
+    sg_end_pass();
+    sg_begin_pass(ndv_compute_pass());
+    apply_dispatch_indirect(&s);
+    sg_dispatch_indirect(s.indirect_buf, 0);
+    sg_end_pass();
+    sg_commit();
+    T(num_log_called == 0);
+    sg_shutdown();
+}
+
+// a destroyed indirect buffer is an error, but not a validation error
+UTEST(sokol_gfx, dispatch_indirect_buffer_alive) {
+    setup_with_compute(&(sg_desc){0});
+    const dispatch_indirect_setup_t s = create_dispatch_indirect_setup();
+    sg_buffer dead_buf = sg_make_buffer(&(sg_buffer_desc){
+        .usage = { .indirect_buffer = true, .storage_buffer = true },
+        .size = 16,
+    });
+    sg_destroy_buffer(dead_buf);
+    sg_begin_pass(ndv_compute_pass());
+    apply_dispatch_indirect(&s);
+    reset_log_items();
+    sg_dispatch_indirect(dead_buf, 0);
+    T(log_items[0] == SG_LOGITEM_DISPATCH_INDIRECT_BUFFER_ALIVE);
+    T(num_log_called == 1);
+    sg_end_pass();
+    sg_commit();
+    sg_shutdown();
+}
+
+// an indirect buffer in failed state silently skips the dispatch
+UTEST(sokol_gfx, dispatch_indirect_buffer_failed_silent) {
+    setup_with_compute(&(sg_desc){0});
+    const dispatch_indirect_setup_t s = create_dispatch_indirect_setup();
+    sg_buffer failed_buf = sg_alloc_buffer();
+    sg_fail_buffer(failed_buf);
+    sg_begin_pass(ndv_compute_pass());
+    apply_dispatch_indirect(&s);
+    reset_log_items();
+    sg_dispatch_indirect(failed_buf, 0);
+    T(num_log_called == 0);
+    sg_end_pass();
+    sg_commit();
+    sg_shutdown();
+}
+
+// outside a pass the dispatch is silently skipped
+UTEST(sokol_gfx, dispatch_indirect_outside_pass_silent) {
+    setup_with_compute(&(sg_desc){0});
+    const dispatch_indirect_setup_t s = create_dispatch_indirect_setup();
+    reset_log_items();
+    sg_dispatch_indirect(s.indirect_buf, 0);
+    T(num_log_called == 0);
+    sg_shutdown();
+}
+
+// usage.write_transient indirect buffers must be written in the current frame
+static sg_buffer create_transient_indirect_buffer(bool with_storage) {
+    return sg_make_buffer(&(sg_buffer_desc){
+        .usage = { .indirect_buffer = true, .storage_buffer = with_storage, .write_transient = true },
+        .size = 32,
+    });
+}
+
+static void write_transient_indirect_buffer(sg_buffer buf) {
+    const uint32_t args[8] = { 3, 1, 0, 0 };
+    sg_write_buffer_transient(&(sg_write_buffer_desc){ .src.data = SG_RANGE(args), .dst.buffer = buf });
+}
+
+UTEST(sokol_gfx, draw_indirect_buffer_transient_missing) {
+    setup_with_compute(&(sg_desc){0});
+    const draw_indirect_setup_t s = create_draw_indirect_setup();
+    sg_buffer buf = create_transient_indirect_buffer(false);
+    sg_begin_pass(ndv_render_pass());
+    apply_draw_indirect(&s, false);
+    reset_log_items();
+    sg_draw_indirect(buf, 0);
+    T(log_items[0] == SG_LOGITEM_VALIDATE_DRAW_INDIRECT_BUFFER_WRITE_BUFFER_TRANSIENT_MISSING);
+    T(log_items[1] == SG_LOGITEM_VALIDATION_FAILED);
+    T(num_log_called == 2);
+    sg_end_pass();
+    sg_commit();
+    sg_shutdown();
+}
+
+UTEST(sokol_gfx, draw_indirect_buffer_transient_ok) {
+    setup_with_compute(&(sg_desc){0});
+    const draw_indirect_setup_t s = create_draw_indirect_setup();
+    sg_buffer buf = create_transient_indirect_buffer(false);
+    write_transient_indirect_buffer(buf);
+    sg_begin_pass(ndv_render_pass());
+    apply_draw_indirect(&s, false);
+    reset_log_items();
+    sg_draw_indirect(buf, 0);
+    sg_draw_indirect(buf, 16);
+    T(num_log_called == 0);
+    sg_end_pass();
+    sg_commit();
+    sg_shutdown();
+}
+
+// a write in the previous frame doesn't count
+UTEST(sokol_gfx, draw_indirect_buffer_transient_previous_frame) {
+    setup_with_compute(&(sg_desc){0});
+    const draw_indirect_setup_t s = create_draw_indirect_setup();
+    sg_buffer buf = create_transient_indirect_buffer(false);
+    write_transient_indirect_buffer(buf);
+    sg_begin_pass(ndv_render_pass());
+    apply_draw_indirect(&s, false);
+    sg_draw_indirect(buf, 0);
+    sg_end_pass();
+    sg_commit();
+    T(num_log_called == 0);
+    sg_begin_pass(ndv_render_pass());
+    apply_draw_indirect(&s, false);
+    reset_log_items();
+    sg_draw_indirect(buf, 0);
+    T(log_items[0] == SG_LOGITEM_VALIDATE_DRAW_INDIRECT_BUFFER_WRITE_BUFFER_TRANSIENT_MISSING);
+    T(log_items[1] == SG_LOGITEM_VALIDATION_FAILED);
+    T(num_log_called == 2);
+    sg_end_pass();
+    sg_commit();
+    sg_shutdown();
+}
+
+UTEST(sokol_gfx, dispatch_indirect_buffer_transient_missing) {
+    setup_with_compute(&(sg_desc){0});
+    const dispatch_indirect_setup_t s = create_dispatch_indirect_setup();
+    sg_buffer buf = create_transient_indirect_buffer(false);
+    sg_begin_pass(ndv_compute_pass());
+    apply_dispatch_indirect(&s);
+    reset_log_items();
+    sg_dispatch_indirect(buf, 0);
+    T(log_items[0] == SG_LOGITEM_VALIDATE_DISPATCH_INDIRECT_BUFFER_WRITE_BUFFER_TRANSIENT_MISSING);
+    T(log_items[1] == SG_LOGITEM_VALIDATION_FAILED);
+    T(num_log_called == 2);
+    sg_end_pass();
+    sg_commit();
+    sg_shutdown();
+}
+
+UTEST(sokol_gfx, dispatch_indirect_buffer_transient_ok) {
+    setup_with_compute(&(sg_desc){0});
+    const dispatch_indirect_setup_t s = create_dispatch_indirect_setup();
+    sg_buffer buf = create_transient_indirect_buffer(false);
+    write_transient_indirect_buffer(buf);
+    sg_begin_pass(ndv_compute_pass());
+    apply_dispatch_indirect(&s);
+    reset_log_items();
+    sg_dispatch_indirect(buf, 0);
+    sg_dispatch_indirect(buf, 20);
+    T(num_log_called == 0);
+    sg_end_pass();
+    sg_commit();
+    sg_shutdown();
+}
+
+UTEST(sokol_gfx, dispatch_indirect_buffer_transient_previous_frame) {
+    setup_with_compute(&(sg_desc){0});
+    const dispatch_indirect_setup_t s = create_dispatch_indirect_setup();
+    sg_buffer buf = create_transient_indirect_buffer(false);
+    write_transient_indirect_buffer(buf);
+    sg_begin_pass(ndv_compute_pass());
+    apply_dispatch_indirect(&s);
+    sg_dispatch_indirect(buf, 0);
+    sg_end_pass();
+    sg_commit();
+    T(num_log_called == 0);
+    sg_begin_pass(ndv_compute_pass());
+    apply_dispatch_indirect(&s);
+    reset_log_items();
+    sg_dispatch_indirect(buf, 0);
+    T(log_items[0] == SG_LOGITEM_VALIDATE_DISPATCH_INDIRECT_BUFFER_WRITE_BUFFER_TRANSIENT_MISSING);
+    T(log_items[1] == SG_LOGITEM_VALIDATION_FAILED);
+    T(num_log_called == 2);
+    sg_end_pass();
+    sg_commit();
+    sg_shutdown();
+}
+
+// an unwritten buffer which is both bound and used as indirect buffer
+// triggers both the indirect-buffer and the bound-buffer check
+UTEST(sokol_gfx, dispatch_indirect_buffer_transient_missing_and_bound) {
+    setup_with_compute(&(sg_desc){0});
+    const dispatch_indirect_setup_t s = create_dispatch_indirect_setup();
+    sg_buffer buf = create_transient_indirect_buffer(true);
+    sg_view view = sg_make_view(&(sg_view_desc){ .storage_buffer.buffer = buf });
+    sg_begin_pass(ndv_compute_pass());
+    sg_apply_pipeline(s.pip);
+    sg_apply_bindings(&(sg_bindings){ .views[0] = view });
+    reset_log_items();
+    sg_dispatch_indirect(buf, 0);
+    T(log_items[0] == SG_LOGITEM_VALIDATE_DISPATCH_INDIRECT_BUFFER_WRITE_BUFFER_TRANSIENT_MISSING);
+    T(log_items[1] == SG_LOGITEM_VALIDATE_DISPATCH_INDIRECT_WRITE_BUFFER_TRANSIENT_MISSING);
+    T(log_items[2] == SG_LOGITEM_VALIDATION_FAILED);
+    T(num_log_called == 3);
+    sg_end_pass();
+    sg_commit();
+    sg_shutdown();
+}
+
+// sg_write_buffer_transient() is not allowed after the buffer was used
+// in a draw/dispatch-indirect call in the same frame
+UTEST(sokol_gfx, draw_indirect_write_buffer_transient_after_use) {
+    setup_with_compute(&(sg_desc){0});
+    const draw_indirect_setup_t s = create_draw_indirect_setup();
+    sg_buffer buf = create_transient_indirect_buffer(false);
+    write_transient_indirect_buffer(buf);
+    sg_begin_pass(ndv_render_pass());
+    apply_draw_indirect(&s, false);
+    sg_draw_indirect(buf, 0);
+    T(num_log_called == 0);
+    reset_log_items();
+    write_transient_indirect_buffer(buf);
+    T(log_items[0] == SG_LOGITEM_VALIDATE_WRITEBUFFERTRANSIENT_WRITE_BEFORE_INDIRECT);
+    T(log_items[1] == SG_LOGITEM_VALIDATION_FAILED);
+    T(num_log_called == 2);
+    sg_end_pass();
+    sg_commit();
+    sg_shutdown();
+}
+
+UTEST(sokol_gfx, dispatch_indirect_write_buffer_transient_after_use) {
+    setup_with_compute(&(sg_desc){0});
+    const dispatch_indirect_setup_t s = create_dispatch_indirect_setup();
+    sg_buffer buf = create_transient_indirect_buffer(false);
+    write_transient_indirect_buffer(buf);
+    sg_begin_pass(ndv_compute_pass());
+    apply_dispatch_indirect(&s);
+    sg_dispatch_indirect(buf, 0);
+    T(num_log_called == 0);
+    reset_log_items();
+    write_transient_indirect_buffer(buf);
+    T(log_items[0] == SG_LOGITEM_VALIDATE_WRITEBUFFERTRANSIENT_WRITE_BEFORE_INDIRECT);
+    T(log_items[1] == SG_LOGITEM_VALIDATION_FAILED);
+    T(num_log_called == 2);
+    sg_end_pass();
+    sg_commit();
+    sg_shutdown();
+}
+
+// the write-before-indirect rule also applies outside the pass
+UTEST(sokol_gfx, dispatch_indirect_write_buffer_transient_after_pass) {
+    setup_with_compute(&(sg_desc){0});
+    const dispatch_indirect_setup_t s = create_dispatch_indirect_setup();
+    sg_buffer buf = create_transient_indirect_buffer(false);
+    write_transient_indirect_buffer(buf);
+    sg_begin_pass(ndv_compute_pass());
+    apply_dispatch_indirect(&s);
+    sg_dispatch_indirect(buf, 0);
+    sg_end_pass();
+    reset_log_items();
+    write_transient_indirect_buffer(buf);
+    T(log_items[0] == SG_LOGITEM_VALIDATE_WRITEBUFFERTRANSIENT_WRITE_BEFORE_INDIRECT);
+    T(log_items[1] == SG_LOGITEM_VALIDATION_FAILED);
+    T(num_log_called == 2);
+    sg_commit();
+    sg_shutdown();
+}
+
+// a write in the next frame is allowed again
+UTEST(sokol_gfx, draw_indirect_write_buffer_transient_next_frame_ok) {
+    setup_with_compute(&(sg_desc){0});
+    const draw_indirect_setup_t s = create_draw_indirect_setup();
+    sg_buffer buf = create_transient_indirect_buffer(false);
+    for (int frame = 0; frame < 3; frame++) {
+        write_transient_indirect_buffer(buf);
+        sg_begin_pass(ndv_render_pass());
+        apply_draw_indirect(&s, false);
+        sg_draw_indirect(buf, 0);
+        sg_end_pass();
+        sg_commit();
+    }
+    T(num_log_called == 0);
+    sg_shutdown();
+}
+
+// multiple writes before the first indirect use are allowed
+UTEST(sokol_gfx, draw_indirect_write_buffer_transient_multiple_writes_ok) {
+    setup_with_compute(&(sg_desc){0});
+    const draw_indirect_setup_t s = create_draw_indirect_setup();
+    sg_buffer buf = create_transient_indirect_buffer(false);
+    const uint32_t args[4] = { 3, 1, 0, 0 };
+    sg_write_buffer_transient(&(sg_write_buffer_desc){ .src.data = SG_RANGE(args), .dst.buffer = buf });
+    sg_write_buffer_transient(&(sg_write_buffer_desc){ .src.data = SG_RANGE(args), .dst = { .buffer = buf, .offset = 16 } });
+    sg_begin_pass(ndv_render_pass());
+    apply_draw_indirect(&s, false);
+    sg_draw_indirect(buf, 0);
+    sg_draw_indirect(buf, 16);
+    sg_end_pass();
+    sg_commit();
+    T(num_log_called == 0);
+    sg_shutdown();
+}
+
+// a skipped draw (here: failed vertex buffer) doesn't count as use
+UTEST(sokol_gfx, draw_indirect_write_buffer_transient_after_skipped_draw_ok) {
+    setup_with_compute(&(sg_desc){0});
+    const draw_indirect_setup_t s = create_draw_indirect_setup();
+    sg_buffer buf = create_transient_indirect_buffer(false);
+    sg_buffer failed_vbuf = sg_alloc_buffer();
+    sg_fail_buffer(failed_vbuf);
+    write_transient_indirect_buffer(buf);
+    sg_begin_pass(ndv_render_pass());
+    sg_apply_pipeline(s.pip);
+    sg_apply_bindings(&(sg_bindings){ .vertex_buffers[0] = failed_vbuf });
+    sg_draw_indirect(buf, 0);
+    sg_end_pass();
+    reset_log_items();
+    write_transient_indirect_buffer(buf);
+    T(num_log_called == 0);
     sg_commit();
     sg_shutdown();
 }

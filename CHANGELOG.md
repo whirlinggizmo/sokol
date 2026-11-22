@@ -1,5 +1,282 @@
 ## Updates
 
+### 21-Nov-2026
+
+- sokol_gfx.h: added indirect draw and dispatch on backends with
+  compute support (e.g. not on WebGL2 and macOS/iOS+GL):
+
+  - a new buffer usage `sg_buffer_usage.indirect_buffer` (usually combined
+    with `.storage_buffer` to let a compute shader write indirect draw/dispatch
+    args)
+  - two new functions `sg_draw_indirect(buf, offset)` and `sg_dispatch_indirect(buf, offset)`
+  - 'reference structs' for the indirect draw/dispatch argument
+    layout:
+        - `sg_draw_indirect_args`
+        - `sg_draw_indirect_indexed_args`
+        - `sg_dispatch_indirect_args`
+  - two new feature flags `sg_features.draw_indirect_base_instance`
+    and `sg_features.draw_indirect_index_buffer_offset` for portability
+    caveats on GL/GLES, WebGPU and Vulkan
+  - new trace hooks, frame stats and validation checks
+
+  For implementation details and caveats see the new documentation
+  section `ON INDIRECT DRAW AND DISPATCH` in sokol_gfx.h
+
+Related changes in other headers:
+
+- sokol_app.h: the WebGPU and Vulkan backends now request the optional
+  features `IndirectFirstInstance` and `drawIndirectFirstInstance`
+- sokol_cmdbuf.h: new functions `scb_draw_indirect()` and `scb_dispatch_indirect()`
+- sokol_gfx_imgui.h: shows the new feature flags, frame stats and
+  trace hook calls. Also some unrelated UI improvements in the debug UI:
+  the lists are now horizontally resizeable and the capture list selection
+  and hover state remain stable when debug-groups are collapsed.
+
+New sample (requires a WebGPU capable browser):
+
+- [draw-indirect-sapp](https://floooh.github.io/sokol-webgpu/player.html?name=draw-indirect)
+- [C source](https://github.com/floooh/sokol-samples/blob/master/sapp/draw-indirect-sapp.c)
+- [GLSL source](https://github.com/floooh/sokol-samples/blob/master/sapp/draw-indirect-sapp.glsl)
+
+PR: https://github.com/floooh/sokol/pull/1651
+
+### 10-Nov-2026
+
+- sokol_gfx.h: on non-GL backends, the validation code for `sg_shader_desc` now
+  allows texture views that are not associated with a sampler (e.g. texture-views
+  that are not referenced in the `sg_shader_desc.texture_sampler_pairs[]` array.
+  This relaxation enables the use of alternative shader cross-compilers that might
+  not care about GL-flavoured GLSL or the sokol_gfx.h GL backend.
+
+  PR: https://github.com/floooh/sokol/pull/1643
+
+  Many thanks to @squk!
+
+- sokol_gfx.h: the max number of sampler bindings in an `sg_apply_bindings()` call
+  has been bumbped from 12 to 14 (the size of `sg_bindings` stays at a nice round
+  256 because I removed the start- and end-canaries, which IMHO is an ok compromise)
+
+  NOTE that to actually make use of the raised limit you also need to update
+  the sokol-shdc binaries!
+
+  Related ticket: https://github.com/floooh/sokol/issues/1626
+  sokol PR: https://github.com/floooh/sokol/pull/1648
+  sokol-shdc PR: https://github.com/floooh/sokol-tools/pull/225
+
+### 08-Nov-2026
+
+- sokol_gfx.h: Fix a behaviour bug caused by a too broad implementation of the idea
+  that 'sokol-gfx skips draw calls involving invalid resources'. The buggy behaviour
+  was that an `sg_apply_bindings()` with invalid resources, or an invalid
+  `sg_apply_uniforms()` call would skip *all* draw calls until the next
+  `sg_apply_pipeline()`, instead of recovering already with the next
+  valid `sg_apply_bindings()` or `sg_apply_uniforms()` call. The new
+  implementation fixes the problem via separate 'skip-draw-flags' for
+  the applied pipeline, bindings and each uniform block slot.
+
+  Issue: https://github.com/floooh/sokol/issues/1644
+  PR: https://github.com/floooh/sokol/pull/1646
+
+  Many thanks to @jiangbo for discovering and reporting the issue!
+
+### 06-Nov-2026
+
+- sokol_app.h android: the sokol-app Android backend now properly
+  handles the Back button/gesture via a new event `SAPP_EVENTTYPE_ANDROID_BACK`,
+  and additionally the 'programmatic quit' protocol of the dektop backends
+  is implemented. More details on how this all works is in the header
+  documentation at the end of the `APPLICATION QUIT` section.
+
+  PR: https://github.com/floooh/sokol/pull/1641
+
+  Many thanks to @jiangbo and @skylersaleh for the discussion
+  and providing potential solutions!
+
+### 03-Nov-2026
+
+- sokol_app.h macOS: the mouse click to activate an inactive window is
+  now also forwarded to the application, this harmonizes behaviour
+  with Windows and Linux.
+
+  PR: https://github.com/floooh/sokol/pull/1640
+
+  Many thanks to @kkushtel!
+
+### 02-Nov-2026
+
+- sokol_gl.h: now works out-of-the-box when sokol_app.h has
+  been initialized without depth buffer.
+
+  PR: https://github.com/floooh/sokol/pull/1639
+
+### 01-Nov-2026
+
+- sokol_app.h d3d11: The DXGI swapchain buffers are now resized during
+  window resizing like on other platforms. This was disabled so far because
+  of an excessive memory spike when changing the window size
+  quickly (or rather: resizing like a madman). I have now finally
+  found a good and simple solution (TL;DR: during every resize do a
+  ClearState => Flush => IDXGIDevice3::Trim, with the Trim being the
+  important part). The IDXGIDevice3::Trim method is only supported since
+  Win8.1, and I didn't bother with a specific fallback plan for Win7
+  except simply not calling the Trim method.
+  (Win7 is technically still supported by the sokol headers, but I can't
+  test that code path anymore, and I guess it's about time to slowly
+  deprecate it - Microsoft has ended support in 2020 too after all).
+
+  Side effect for other backends: the RESIZE event is now also fired
+  during the modal window resize for GL and WebGPU.
+
+  PR: https://github.com/floooh/sokol/pull/1638
+
+  Fixes: https://github.com/floooh/sokol/issues/853 and https://github.com/floooh/sokol/issues/414
+
+### 31-Oct-2026
+
+- sokol_app.h d3d11/dxgi: when vsync is disabled via `sapp_desc.disable_vsync`,
+  presentation will now happen with `DXGI_PRESENT_ALLOW_TEARING` instead of
+  `DXGI_PRESENT_DO_NOT_WAIT` (with the exception that during the modal window
+  movemenet/resize loop `DXGI_PRESENT_DO_NOT_WAIT` is used, since only this
+  specific mode avoids window system stuttering on NVIDIA drivers).
+
+  Original PR by @sk0pega: https://github.com/floooh/sokol/pull/1628
+
+  Final PR on top of that: https://github.com/floooh/sokol/pull/1636
+
+### 29-Oct-2026
+
+sokol_audio.h linux: sokol-audio on Linux (and FreeBSD) has a new backend which
+talks to the PulseAudio libraries instead of ALSA, and the PulseAudio backend is
+now the default (which automatically gets rid of a couple of old bugs with the
+ALSA backend on some Linux configs).
+
+You need to fix your build setup:
+
+- install the PulseAudio dev-package (e.g. on Debian/Ubuntu: `libpulse-dev`)
+- in the link step, replace `-lasound` with `-lpulse-simple -lpulse`
+
+NOTE: pretty much all Linux desktop systems should support PulseAudio
+out of the box, even when the latest fashion item is called 'PipeWire'.
+On such systems, PulseAudio (and ALSA) compatibility is achieved via
+shim libraries on top of PipeWire. Think of PulseAudio or ALSA as
+the client API, and PipeWire as the actual audio system. On
+FreeBSD the compatibility situation might be a bit more complicated though.
+
+Also: The old ALSA backend is still in sokol_audio.h. To continue using this,
+add a `#define SAUDIO_USE_ALSA (1)` before including the `sokol_audio.h`
+implementation. Please consider the ALSA backend as deprecated though.
+
+PR: https://github.com/floooh/sokol/pull/1635
+
+### 27-Oct-2026
+
+A small followup update to the recent sokol-gfx resource API updates: it's now
+valid to write initial data into `.usage.copy_dst` resources either
+via `sg_buffer/image_desc.data` or combined with `.usage.write_unsealed`
+and then writing via calls to `sg_write_buffer/image_unsealed()`.
+The only exception are depth- and depth-stencil images, those cannot
+be initialized with CPU-side data (which is caught with new validation
+checks).
+
+This change only required relaxing the validation layer and the restriction
+was an accidential leftover from the old `sg_update_*()` functions.
+
+Issue: https://github.com/floooh/sokol/issues/1631
+PR: https://github.com/floooh/sokol/pull/1633
+
+
+### 26-Oct-2026
+
+The `./tests/` directory now has a new (LLM generated) mock library for the
+WebGPU API surface used by sokol_gfx.h, along with a new test (also LLM
+generated) which focuses on code coverage in the WebGPU backend. This
+test uncovered a couple of minor issues which were fixed in the same PR.
+
+Fixed issues are listed in the PR description: https://github.com/floooh/sokol/pull/1632
+
+### 25-Oct-2026
+
+The next step of the new sokol_gfx.h resource update API, and some minor
+API cleanup breaking changes in `sg_image_desc`:
+
+- A new function `sg_copy_image_to_image()` for copying data between
+  image objects, see the new example [image-copy-sapp](https://floooh.github.io/sokol-html5/image-copy-sapp-ui.html) for how to use, and for usage restrictions and caveats
+  see the updated documentation in the doc section `ON COPYING DATA BETWEEN RESOURCES`
+  and the doc header of the new struct `sg_copy_image_to_image_desc`
+- Writing initial data into storage images in `sg_make_image()` or via
+  `sg_write_image_unsealed()` is now allowed
+- A new feature flag `sg_features.copy_image_to_image_relaxed_pixel_format` has been
+  added. When this is false, `sg_copy_image_to_image` is only allowed for
+  renderable pixel formats (this is a restriction in GL below version 4.3
+  and GLES below version 3.2)
+- breaking changes:
+    - `sg_image_desc.data` has changed from an array of per-mip-level `sg_range`
+      structs to a single `sg_range` struct. This means that the initial content
+      for images must now be provided through a single ptr/size pair as a tightly
+      packed blob including all mip levels and slices.  For situations where the
+      mip levels are not tightly packed, create the image with
+      `.usage.write_unsealed` and upload the data by calling
+      `sg_write_image_unsealed()` in a loop (one call per mip level or even one
+      call per array / depth slice). Don't forget to call `sg_seal_image()` after
+      uploading all data and before using the image.
+    - Related: the struct `sg_image_data` and the global constant
+      `SG_MAX_MIPMAPS` have been removed since they are no longer used
+      in the public API.
+    - The flag `sg_image_usage.immutable` has been removed. This was already
+      redundant before and doesn't make a behaviour difference in any
+      backend 3D API.
+- validation changes:
+    - all copy functions with transient resources as source now validate
+      that the transient resource was written in the same frame (this
+      was a validation gap in the previous resource API updates)
+    - `sg_copy_buffer_to_image()` into a depth- or depth-stencil-image
+      is now explicitly rejected (this was a gap in the validation layer)
+    - four redundant validatition check in `sg_make_view` for pass
+      attachments have been removed, those checks could never be triggered
+      because validation checks during image creation would already kick in
+- bug fixes:
+    - the data size validation for copying initial data into mipmapped
+      3D textures was broken (the size for any but the top-level mipmap
+      was computed wrongly)
+    - the validation check for read-overflow in the `sg_write_image_*()`
+      functions and some asserts in backend-functions were too strict for some
+      valid write operations
+    - in the D3D11 backend: `sg_write_image_unsealed()` and
+      `sg_copy_buffer_to_image()` failed for hardware-compressed
+      image formats and small mip levels (with dimension less than
+      the compression block size).
+    - in the GL backend: the MSAA resolve in `sg_end_pass()` was
+      clipped against an active scissor rectangle
+- other changes: the headers `sokol_gl.h`, `sokol_debugtext.h` and
+  `sokol_nuklear.h` have been fixed for the `sg_image_desc.data`
+  type change, the header `sokol_shape.h` has a workaround for
+  enabling the warning `-Wshadow` on macOS (macOS system headers
+  define a global symbol called `pi` which collided with a local
+  variable in `sokol_shape.h`)
+
+
+### 17-Oct-2026
+
+A small fix has been applied to sokol_imgui.h for Dear ImGui v1.93.0 (backward
+compatible with 1.92.x). Dear ImGui 1.93.0 added a new macOS specifc 'hack' to
+guess the better builtin default font (bitmap vs TTF), and this new guess caused the
+TTF font to be selected on macOS for sokol_imgui.h unless sokol_app.h is
+initialized with `.high_dpi = true` (...and the TTF font looks pretty bad in a
+low-dpi scenario compared to the crisp bitmap font). sokol_imgui.h now
+communicates the actual dpi-scale to Dear ImGui before the default font is
+created so that it no longer needs to 'guess' the correct font. E.g. by default
+(on macOS) the crisp bitmap font is used, and when sokol_app.h is initialized
+with `.high_dpi = true` the TTF font, which looks nicer with native high-dpi
+resolution.
+
+PR: https://github.com/floooh/sokol/pull/1620
+
+Note that the [dcimgui source distribution](https://github.com/floooh/dcimgui)
+is not yet on Dear ImGui v1.93.0 because of a couple of Dear Bindings issues:
+
+- https://github.com/dearimgui/dear_bindings/issues/127
+- https://github.com/dearimgui/dear_bindings/issues/128
+
 ### 12-Oct-2026
 
 In sokol_gfx.h, fragment shaders can now write into storage buffers (previously

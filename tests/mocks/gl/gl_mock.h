@@ -26,7 +26,7 @@
 
 #define GL_MOCK_MAX_OBJECTS (256)
 #define GL_MOCK_MAX_CALLS (4096)
-#define GL_MOCK_MAX_CALL_ARGS (12)
+#define GL_MOCK_MAX_CALL_ARGS (16)
 #define GL_MOCK_MAX_TEXTURE_UNITS (32)
 #define GL_MOCK_MAX_TEXTURE_TARGETS (6)
 #define GL_MOCK_MAX_IMAGE_UNITS (16)
@@ -100,6 +100,8 @@ typedef struct {
     int num_subimage;           // number of glTexSubImage* / glCompressedTexSubImage* calls
     int num_subimage_unpack_buffer; // ...of which sourced from a GL_PIXEL_UNPACK_BUFFER
     GLuint last_unpack_buffer;  // GL_PIXEL_UNPACK_BUFFER bound at the most recent such call
+    int num_copy_read;          // number of glCopyImageSubData calls reading from this texture
+    int num_copy_write;         // number of glCopyImageSubData calls writing into this texture
 } gl_mock_texture_info_t;
 
 typedef struct {
@@ -158,6 +160,8 @@ typedef struct {
     GLuint copy_read_buffer;
     GLuint copy_write_buffer;
     GLuint pixel_unpack_buffer;
+    GLuint draw_indirect_buffer;
+    GLuint dispatch_indirect_buffer;
     GLenum active_texture;      // GL_TEXTURE0 + unit
 } gl_mock_bindings_t;
 
@@ -228,6 +232,9 @@ extern bool gl_mock_shader_info(GLuint name, gl_mock_shader_info_t* out);
 extern bool gl_mock_program_info(GLuint name, gl_mock_program_info_t* out);
 
 // call log
+// NOTE: glDrawArraysIndirect, glDrawElementsIndirect and glDispatchComputeIndirect
+// record one extra argument after the GL arguments: the buffer bound to
+// GL_DRAW_INDIRECT_BUFFER / GL_DISPATCH_INDIRECT_BUFFER at call time
 extern int gl_mock_num_calls(void);
 extern const gl_mock_call_t* gl_mock_call(int index);
 extern int gl_mock_count_calls(gl_mock_func_t func);

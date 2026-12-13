@@ -13,6 +13,7 @@
 #include "sokol_gfx.h"
 #include "utest.h"
 #include <limits.h>     // INT_MAX
+#include <math.h>       // NAN, INFINITY
 
 #define T(b) EXPECT_TRUE(b)
 
@@ -2808,8 +2809,8 @@ UTEST(sokol_gfx, copy_image_to_image_compressed_small_mips) {
 
 UTEST(sokol_gfx, copy_image_to_image_depth) {
     setup(&(sg_desc){0});
-    const sg_pixel_format fmts[2] = { SG_PIXELFORMAT_DEPTH, SG_PIXELFORMAT_DEPTH_STENCIL };
-    for (int i = 0; i < 2; i++) {
+    const sg_pixel_format fmts[4] = { SG_PIXELFORMAT_DEPTH, SG_PIXELFORMAT_DEPTH_STENCIL, SG_PIXELFORMAT_DEPTH16, SG_PIXELFORMAT_DEPTH32F };
+    for (int i = 0; i < 4; i++) {
         sg_image src = sg_make_image(&(sg_image_desc){
             .usage = { .depth_stencil_attachment = true, .copy_src = true },
             .width = 16,
@@ -5212,7 +5213,9 @@ UTEST(sokol_gfx, query_pixelformat_bytesperpixel) {
     T(sg_query_pixelformat(SG_PIXELFORMAT_RGBA32SI).bytes_per_pixel == 16);
     T(sg_query_pixelformat(SG_PIXELFORMAT_RGBA32F).bytes_per_pixel == 16);
     T(sg_query_pixelformat(SG_PIXELFORMAT_DEPTH).bytes_per_pixel == 4);
-    T(sg_query_pixelformat(SG_PIXELFORMAT_DEPTH_STENCIL).bytes_per_pixel == 4);
+    T(sg_query_pixelformat(SG_PIXELFORMAT_DEPTH_STENCIL).bytes_per_pixel == 8);
+    T(sg_query_pixelformat(SG_PIXELFORMAT_DEPTH16).bytes_per_pixel == 2);
+    T(sg_query_pixelformat(SG_PIXELFORMAT_DEPTH32F).bytes_per_pixel == 4);
     T(sg_query_pixelformat(SG_PIXELFORMAT_BC1_RGBA).bytes_per_pixel == 0);
     T(sg_query_pixelformat(SG_PIXELFORMAT_BC2_RGBA).bytes_per_pixel == 0);
     T(sg_query_pixelformat(SG_PIXELFORMAT_BC3_RGBA).bytes_per_pixel == 0);
@@ -5230,6 +5233,47 @@ UTEST(sokol_gfx, query_pixelformat_bytesperpixel) {
     T(sg_query_pixelformat(SG_PIXELFORMAT_EAC_R11SN).bytes_per_pixel == 0);
     T(sg_query_pixelformat(SG_PIXELFORMAT_EAC_R11).bytes_per_pixel == 0);
     T(sg_query_pixelformat(SG_PIXELFORMAT_EAC_R11SN).bytes_per_pixel == 0);
+    sg_shutdown();
+}
+
+// explicit depth formats are depth-only (no stencil) attachment formats
+UTEST(sokol_gfx, query_pixelformat_explicit_depth) {
+    setup(&(sg_desc){0});
+    const sg_pixel_format fmts[2] = { SG_PIXELFORMAT_DEPTH16, SG_PIXELFORMAT_DEPTH32F };
+    for (int i = 0; i < 2; i++) {
+        const sg_pixelformat_info info = sg_query_pixelformat(fmts[i]);
+        T(info.depth);
+        T(!info.compressed);
+        sg_image img = sg_make_image(&(sg_image_desc){
+            .usage.depth_stencil_attachment = true,
+            .width = 16,
+            .height = 16,
+            .sample_count = 4,
+            .pixel_format = fmts[i],
+        });
+        T(sg_query_image_state(img) == SG_RESOURCESTATE_VALID);
+        sg_view view = sg_make_view(&(sg_view_desc){ .depth_stencil_attachment.image = img });
+        T(sg_query_view_state(view) == SG_RESOURCESTATE_VALID);
+        sg_pipeline pip = sg_make_pipeline(&(sg_pipeline_desc){
+            .shader = sg_make_shader(&(sg_shader_desc){0}),
+            .depth.pixel_format = fmts[i],
+            .sample_count = 4,
+        });
+        T(sg_query_pipeline_state(pip) == SG_RESOURCESTATE_VALID);
+        sg_destroy_pipeline(pip);
+        sg_destroy_view(view);
+        sg_destroy_image(img);
+    }
+    T(num_log_called == 0);
+    // like DEPTH, explicit depth formats cannot be used as color attachments
+    sg_image img = sg_make_image(&(sg_image_desc){
+        .usage.color_attachment = true,
+        .width = 16,
+        .height = 16,
+        .pixel_format = SG_PIXELFORMAT_DEPTH16,
+    });
+    T(sg_query_image_state(img) == SG_RESOURCESTATE_FAILED);
+    T(log_items[0] == SG_LOGITEM_VALIDATE_IMAGEDESC_COLOR_ATTACHMENT_PIXELFORMAT);
     sg_shutdown();
 }
 
@@ -5254,7 +5298,10 @@ UTEST(sokol_gfx, query_row_pitch) {
     T(sg_query_row_pitch(SG_PIXELFORMAT_BC1_RGBA, 1024, 1) == 2048);
     T(sg_query_row_pitch(SG_PIXELFORMAT_BC1_RGBA, 1, 1) == 8);
     T(sg_query_row_pitch(SG_PIXELFORMAT_DEPTH, 256, 4) == 1024);
-    T(sg_query_row_pitch(SG_PIXELFORMAT_DEPTH_STENCIL, 256, 4) == 1024);
+    T(sg_query_row_pitch(SG_PIXELFORMAT_DEPTH_STENCIL, 256, 4) == 2048);
+    T(sg_query_row_pitch(SG_PIXELFORMAT_DEPTH16, 256, 4) == 512);
+    T(sg_query_row_pitch(SG_PIXELFORMAT_DEPTH16, 13, 4) == 28);
+    T(sg_query_row_pitch(SG_PIXELFORMAT_DEPTH32F, 256, 4) == 1024);
     sg_shutdown();
 }
 
@@ -5265,6 +5312,9 @@ UTEST(sokol_gfx, sg_query_surface_pitch) {
     T(sg_query_surface_pitch(SG_PIXELFORMAT_RG8, 1, 1, 1) == 2);
     T(sg_query_surface_pitch(SG_PIXELFORMAT_RG8, 256, 256, 4) == (256 * 256 * 2));
     T(sg_query_surface_pitch(SG_PIXELFORMAT_RGBA32F, 256, 256, 1) == (256 * 256 * 16));
+    T(sg_query_surface_pitch(SG_PIXELFORMAT_DEPTH16, 256, 256, 1) == (256 * 256 * 2));
+    T(sg_query_surface_pitch(SG_PIXELFORMAT_DEPTH32F, 256, 256, 1) == (256 * 256 * 4));
+    T(sg_query_surface_pitch(SG_PIXELFORMAT_DEPTH_STENCIL, 256, 256, 1) == (256 * 256 * 8));
     T(sg_query_surface_pitch(SG_PIXELFORMAT_BC1_RGBA, 256, 256, 1) == (256 * 2 * 64));
     T(sg_query_surface_pitch(SG_PIXELFORMAT_BC1_RGBA, 256, 1, 1) == (256 * 2));
     T(sg_query_surface_pitch(SG_PIXELFORMAT_BC1_RGBA, 256, 2, 1) == (256 * 2));
@@ -5480,6 +5530,169 @@ UTEST(sokol_gfx, max_pass_attachments) {
     T(log_items[0] == SG_LOGITEM_BEGINPASS_TOO_MANY_COLOR_ATTACHMENTS);
     T(log_items[1] == SG_LOGITEM_BEGINPASS_TOO_MANY_RESOLVE_ATTACHMENTS);
     sg_end_pass();
+    sg_commit();
+    sg_shutdown();
+}
+
+// integer color attachment clear value validation tests
+
+static sg_view make_test_color_att(sg_pixel_format fmt) {
+    return sg_make_view(&(sg_view_desc){
+        .color_attachment.image = sg_make_image(&(sg_image_desc){
+            .usage.color_attachment = true,
+            .width = 16,
+            .height = 16,
+            .pixel_format = fmt,
+        }),
+    });
+}
+
+static void int_clear_pass(sg_pixel_format fmt, sg_load_action load_action, sg_color clear_value) {
+    reset_log_items();
+    sg_begin_pass(&(sg_pass){
+        .action.colors[0] = { .load_action = load_action, .clear_value = clear_value },
+        .attachments.colors[0] = make_test_color_att(fmt),
+    });
+    sg_end_pass();
+}
+
+UTEST(sokol_gfx, begin_pass_int_clear_default_action) {
+    setup(&(sg_desc){0});
+    const sg_pixel_format fmts[] = {
+        SG_PIXELFORMAT_R8UI, SG_PIXELFORMAT_R8SI, SG_PIXELFORMAT_R16UI, SG_PIXELFORMAT_R16SI,
+        SG_PIXELFORMAT_RG8UI, SG_PIXELFORMAT_RG8SI, SG_PIXELFORMAT_R32UI, SG_PIXELFORMAT_R32SI,
+        SG_PIXELFORMAT_RG16UI, SG_PIXELFORMAT_RG16SI, SG_PIXELFORMAT_RGBA8UI, SG_PIXELFORMAT_RGBA8SI,
+        SG_PIXELFORMAT_RG32UI, SG_PIXELFORMAT_RG32SI, SG_PIXELFORMAT_RGBA16UI, SG_PIXELFORMAT_RGBA16SI,
+        SG_PIXELFORMAT_RGBA32UI, SG_PIXELFORMAT_RGBA32SI,
+    };
+    for (size_t i = 0; i < sizeof(fmts) / sizeof(fmts[0]); i++) {
+        reset_log_items();
+        // default pass action clears to { 0, 0, 0, 1 }
+        sg_begin_pass(&(sg_pass){ .attachments.colors[0] = make_test_color_att(fmts[i]) });
+        sg_end_pass();
+        T(num_log_called == 0);
+    }
+    sg_commit();
+    sg_shutdown();
+}
+
+UTEST(sokol_gfx, begin_pass_int_clear_range_ok) {
+    setup(&(sg_desc){0});
+    int_clear_pass(SG_PIXELFORMAT_R8UI, SG_LOADACTION_CLEAR, (sg_color){ 0, 255, 0, 1 });
+    T(num_log_called == 0);
+    int_clear_pass(SG_PIXELFORMAT_R8SI, SG_LOADACTION_CLEAR, (sg_color){ -128, 127, 0, 1 });
+    T(num_log_called == 0);
+    int_clear_pass(SG_PIXELFORMAT_R16UI, SG_LOADACTION_CLEAR, (sg_color){ 0, 65535, 0, 1 });
+    T(num_log_called == 0);
+    int_clear_pass(SG_PIXELFORMAT_R16SI, SG_LOADACTION_CLEAR, (sg_color){ -32768, 32767, 0, 1 });
+    T(num_log_called == 0);
+    int_clear_pass(SG_PIXELFORMAT_R32UI, SG_LOADACTION_CLEAR, (sg_color){ 0, 16777216.0f, 0, 1 });
+    T(num_log_called == 0);
+    int_clear_pass(SG_PIXELFORMAT_R32SI, SG_LOADACTION_CLEAR, (sg_color){ -16777216.0f, 16777216.0f, 0, 1 });
+    T(num_log_called == 0);
+    sg_commit();
+    sg_shutdown();
+}
+
+UTEST(sokol_gfx, begin_pass_int_clear_out_of_range) {
+    setup(&(sg_desc){0});
+    int_clear_pass(SG_PIXELFORMAT_R8UI, SG_LOADACTION_CLEAR, (sg_color){ 256, 0, 0, 1 });
+    T(log_items[0] == SG_LOGITEM_VALIDATE_BEGINPASS_COLORATTACHMENTVIEW_INT_CLEARVALUE_RANGE);
+    T(log_items[1] == SG_LOGITEM_VALIDATION_FAILED);
+    int_clear_pass(SG_PIXELFORMAT_RGBA8UI, SG_LOADACTION_CLEAR, (sg_color){ -1, 0, 0, 1 });
+    T(log_items[0] == SG_LOGITEM_VALIDATE_BEGINPASS_COLORATTACHMENTVIEW_INT_CLEARVALUE_RANGE);
+    T(log_items[1] == SG_LOGITEM_VALIDATION_FAILED);
+    int_clear_pass(SG_PIXELFORMAT_RGBA8SI, SG_LOADACTION_CLEAR, (sg_color){ -129, 0, 0, 1 });
+    T(log_items[0] == SG_LOGITEM_VALIDATE_BEGINPASS_COLORATTACHMENTVIEW_INT_CLEARVALUE_RANGE);
+    T(log_items[1] == SG_LOGITEM_VALIDATION_FAILED);
+    int_clear_pass(SG_PIXELFORMAT_RGBA16SI, SG_LOADACTION_CLEAR, (sg_color){ 0, 32768, 0, 1 });
+    T(log_items[0] == SG_LOGITEM_VALIDATE_BEGINPASS_COLORATTACHMENTVIEW_INT_CLEARVALUE_RANGE);
+    T(log_items[1] == SG_LOGITEM_VALIDATION_FAILED);
+    // NOTE: 16777217.0f rounds to 16777216.0f, use the next float above 2^24
+    int_clear_pass(SG_PIXELFORMAT_R32UI, SG_LOADACTION_CLEAR, (sg_color){ 16777218.0f, 0, 0, 1 });
+    T(log_items[0] == SG_LOGITEM_VALIDATE_BEGINPASS_COLORATTACHMENTVIEW_INT_CLEARVALUE_RANGE);
+    T(log_items[1] == SG_LOGITEM_VALIDATION_FAILED);
+    int_clear_pass(SG_PIXELFORMAT_R32SI, SG_LOADACTION_CLEAR, (sg_color){ -16777218.0f, 0, 0, 1 });
+    T(log_items[0] == SG_LOGITEM_VALIDATE_BEGINPASS_COLORATTACHMENTVIEW_INT_CLEARVALUE_RANGE);
+    T(log_items[1] == SG_LOGITEM_VALIDATION_FAILED);
+    sg_commit();
+    sg_shutdown();
+}
+
+UTEST(sokol_gfx, begin_pass_int_clear_nan_inf) {
+    setup(&(sg_desc){0});
+    int_clear_pass(SG_PIXELFORMAT_R32SI, SG_LOADACTION_CLEAR, (sg_color){ NAN, 0, 0, 1 });
+    T(log_items[0] == SG_LOGITEM_VALIDATE_BEGINPASS_COLORATTACHMENTVIEW_INT_CLEARVALUE_RANGE);
+    T(log_items[1] == SG_LOGITEM_VALIDATION_FAILED);
+    int_clear_pass(SG_PIXELFORMAT_R32UI, SG_LOADACTION_CLEAR, (sg_color){ INFINITY, 0, 0, 1 });
+    T(log_items[0] == SG_LOGITEM_VALIDATE_BEGINPASS_COLORATTACHMENTVIEW_INT_CLEARVALUE_RANGE);
+    T(log_items[1] == SG_LOGITEM_VALIDATION_FAILED);
+    int_clear_pass(SG_PIXELFORMAT_R32SI, SG_LOADACTION_CLEAR, (sg_color){ -INFINITY, 0, 0, 1 });
+    T(log_items[0] == SG_LOGITEM_VALIDATE_BEGINPASS_COLORATTACHMENTVIEW_INT_CLEARVALUE_RANGE);
+    T(log_items[1] == SG_LOGITEM_VALIDATION_FAILED);
+    sg_commit();
+    sg_shutdown();
+}
+
+UTEST(sokol_gfx, begin_pass_int_clear_fraction) {
+    setup(&(sg_desc){0});
+    int_clear_pass(SG_PIXELFORMAT_RGBA8UI, SG_LOADACTION_CLEAR, (sg_color){ 0.5f, 0, 0, 1 });
+    T(log_items[0] == SG_LOGITEM_VALIDATE_BEGINPASS_COLORATTACHMENTVIEW_INT_CLEARVALUE_FRACTION);
+    T(log_items[1] == SG_LOGITEM_VALIDATION_FAILED);
+    int_clear_pass(SG_PIXELFORMAT_RGBA8SI, SG_LOADACTION_CLEAR, (sg_color){ 0, -0.5f, 0, 1 });
+    T(log_items[0] == SG_LOGITEM_VALIDATE_BEGINPASS_COLORATTACHMENTVIEW_INT_CLEARVALUE_FRACTION);
+    T(log_items[1] == SG_LOGITEM_VALIDATION_FAILED);
+    // NOTE: 1000000.5f is exact, floats below 2^23 can have a 0.5 fraction
+    int_clear_pass(SG_PIXELFORMAT_R32UI, SG_LOADACTION_CLEAR, (sg_color){ 1000000.5f, 0, 0, 1 });
+    T(log_items[0] == SG_LOGITEM_VALIDATE_BEGINPASS_COLORATTACHMENTVIEW_INT_CLEARVALUE_FRACTION);
+    T(log_items[1] == SG_LOGITEM_VALIDATION_FAILED);
+    sg_commit();
+    sg_shutdown();
+}
+
+UTEST(sokol_gfx, begin_pass_int_clear_multiple_errors) {
+    setup(&(sg_desc){0});
+    // r: out of range, g: fraction, b and a: OK
+    int_clear_pass(SG_PIXELFORMAT_RGBA8UI, SG_LOADACTION_CLEAR, (sg_color){ 256, 0.5f, 0, 1 });
+    T(log_items[0] == SG_LOGITEM_VALIDATE_BEGINPASS_COLORATTACHMENTVIEW_INT_CLEARVALUE_RANGE);
+    T(log_items[1] == SG_LOGITEM_VALIDATE_BEGINPASS_COLORATTACHMENTVIEW_INT_CLEARVALUE_FRACTION);
+    T(log_items[2] == SG_LOGITEM_VALIDATION_FAILED);
+    sg_commit();
+    sg_shutdown();
+}
+
+UTEST(sokol_gfx, begin_pass_int_clear_ignored_without_clear_action) {
+    setup(&(sg_desc){0});
+    int_clear_pass(SG_PIXELFORMAT_RGBA8UI, SG_LOADACTION_LOAD, (sg_color){ 0.5f, 256, NAN, -1 });
+    T(num_log_called == 0);
+    int_clear_pass(SG_PIXELFORMAT_RGBA8UI, SG_LOADACTION_DONTCARE, (sg_color){ 0.5f, 256, NAN, -1 });
+    T(num_log_called == 0);
+    sg_commit();
+    sg_shutdown();
+}
+
+UTEST(sokol_gfx, begin_pass_int_clear_float_format_not_checked) {
+    setup(&(sg_desc){0});
+    int_clear_pass(SG_PIXELFORMAT_RGBA8, SG_LOADACTION_CLEAR, (sg_color){ 0.5f, 0.25f, 0, 1 });
+    T(num_log_called == 0);
+    int_clear_pass(SG_PIXELFORMAT_RGBA32F, SG_LOADACTION_CLEAR, (sg_color){ 1e30f, -0.5f, 0, 1 });
+    T(num_log_called == 0);
+    sg_commit();
+    sg_shutdown();
+}
+
+UTEST(sokol_gfx, begin_pass_int_clear_second_attachment) {
+    setup(&(sg_desc){0});
+    // only colors[1] is an integer attachment, the fraction in colors[0] is OK
+    sg_begin_pass(&(sg_pass){
+        .action.colors[0] = { .load_action = SG_LOADACTION_CLEAR, .clear_value = { 0.5f, 0, 0, 1 } },
+        .action.colors[1] = { .load_action = SG_LOADACTION_CLEAR, .clear_value = { 1.5f, 0, 0, 1 } },
+        .attachments.colors[0] = make_test_color_att(SG_PIXELFORMAT_RGBA8),
+        .attachments.colors[1] = make_test_color_att(SG_PIXELFORMAT_R16UI),
+    });
+    sg_end_pass();
+    T(log_items[0] == SG_LOGITEM_VALIDATE_BEGINPASS_COLORATTACHMENTVIEW_INT_CLEARVALUE_FRACTION);
+    T(log_items[1] == SG_LOGITEM_VALIDATION_FAILED);
     sg_commit();
     sg_shutdown();
 }

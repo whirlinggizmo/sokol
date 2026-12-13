@@ -1,5 +1,144 @@
 ## Updates
 
+### 12-Dec-2026
+
+- sokol_app.h macos/ios: fixed a regression-crash on shutdown on older
+  macOS versions (e.g. macOS 15) when sokol_app.h is compiled without
+  ARC (the display link object required a manual retain to bump the
+  refcount).
+
+  Many thanks to @KTRosenberg for reporting the issue!
+
+  Issue: https://github.com/floooh/sokol/issues/1677
+
+  PR: https://github.com/floooh/sokol/pull/1678
+
+
+### 11-Dec-2026
+
+- sokol_gfx.h various bugfixes in the Metal backend:
+    - bugfix: `sg_write_buffer_transient()` and `sg_write_image_transient()`
+      could copy data into GPU resources that are still in use by the GPU
+      (this is actually an ancient bug going all the way back to the
+      beginnings of the Metal backend). Many thanks to @ricardobeat
+      for discovering and raising the (rather embarrasing) issue!
+    - related but less critical: a similar write hazard happened
+      on the internal per-frame uniform buffers when `sg_commit()`
+      was called on an 'empty' frame
+    - and another fix for a fairly esoteric issue: `sg_shutdown()`
+      might hang when it was called 'in the middle of a frame'
+      (e.g. before `sg_commit()` was called)
+
+  Issue: https://github.com/floooh/sokol/issues/1675
+  PR: https://github.com/floooh/sokol/pull/1676
+
+### 07-Dec-2026
+
+- sokol_gfx.h: fixed clearing render pass attachments with integer pixel formats
+  (`SG_PIXELFORMAT_*UI` and `SG_PIXELFORMAT_*SI`) in the GL and Vulkan backends.
+
+  The validation layer now checks the clear values for integer attachments
+  in `sg_begin_pass()`: the clear value components must be whole numbers
+  in the value range of the pixel format, and for 32-bit integer formats the
+  value range is limited to +/-(1<<24) (since this is the largest range where
+  a float can represent all integer values).
+
+  Also see the new documentation section in the `sg_pass_action` header comment.
+
+  Behaviour change: the default clear color is now black `{ 0.0f, 0.0f, 0.0f,
+  1.0f }`, this had to be changed because the default clear color isn't valid
+  for integer pixel formats.
+
+  Issue: https://github.com/floooh/sokol/issues/1670
+  PR: https://github.com/floooh/sokol/pull/1672
+
+  Many thanks to @Temtaime for raising the issue!
+
+### 06-Dec-2026
+
+- sokol_app.h: key up/down events (`SAPP_EVENTTYPE_KEY_UP` and `SAPP_EVENTTYPE_KEY_DOWN`)
+  now give the localized unicode code point of the key in `sapp_event.char_code`.
+  For instance on a German layout, a key up/down event key
+  `.key_code == SAPP_KEYCODE_Y` gives a `.char_code == 'z'` or
+  `.char_code = 'Z'` (when Shift/CapsLock is also active).
+
+  NOTE: this is only implemented for the desktop platforms and web, e.g. not
+  for iOS and Android.
+
+  The change comes with minor breaking key code mapping fixes:
+    - web: the `Quote` key now maps to `SAPP_KEYCODE_APOSTROPHE`
+      (was `SAPP_KEYCODE_GRAVE_ACCENT`)
+    - web/win32: the `IntlBackslash` key (the `<>` key next to left Shift
+      on ISO keyboards) now maps to `SAPP_KEYCODE_WORLD_1` (was
+      `SAPP_KEYCODE_INVALID` on web and `SAPP_KEYCODE_WORLD_2` on
+      win32).
+
+  Initially I wanted to add a new function `sapp_keycode_to_unicode()` similar
+  to the GLFW function `glfwGetKeyName()` which would have worked fine for native
+  platforms, but implementing this idea for the web turned into a massive pile
+  of dung (while populating the event `.char_code` field is quite trivial).
+
+  Issue: https://github.com/floooh/sokol/issues/1656
+  PR: https://github.com/floooh/sokol/pull/1671
+
+  Many thanks to @Seb-degraff for raising the issue!
+
+### 03-Dec-2026
+
+- sokol_gfx.h gl: removed two hot-path framebuffer-completeness checks
+  (one in `sg_begin_pass()` and one in `sg_copy_image_to_image()`).
+  Turns out that these calls may be quite expensive on WebGL2, and they
+  don't really add any value since the sokol-gfx validation layer
+  catches most of the issues which would lead to an incomplete framebuffer
+  anyway.
+
+  Issue: https://github.com/floooh/sokol/issues/1661
+  PR: https://github.com/floooh/sokol/pull/1669
+
+  Many thanks to @jiangbo for catching the issue!
+
+### 02-Dec-2026
+
+- some code cleanup and bug fixes in sokol_app.h:
+    - linux: the sokol-app Linux backend no longer crashes on shutdown when a custom
+      mouse cursor was still bound (also see PR https://github.com/floooh/sokol/pull/1650,
+      many thanks for @jiangbo for noticing this issue and providing a suggested fix)
+    - the shutdown code has been cleaned up across all platforms (e.g.
+      custom mouse cursors are now generally deinitialized before the window system
+      glue is teared down)
+    - macOS+iOS: various minor lifetime issue cleanups for non-ARC builds
+    - windows: sokol_main() now always gets UTF-8 encoded cmdline args, also
+      when the main() entry point is enforced via `SOKOL_WIN32_FORCE_MAIN`
+    - all public sokol_app.h functions except `sapp_is_valid()` and
+      and `sapp_android_get_native_activity()` assert for `_sapp.valid`
+      now
+    - private sokol-app functions no longer call public API functions,
+      and with this, some code restructuring (which makes the PR look
+      bigger than it actually is)
+    - the various platform entry points (main and WinMain) were cleaned
+      up, unified and moved to the end of sokol_app.h
+
+  PR: https://github.com/floooh/sokol/pull/1659
+
+- sokol_app.h android: fixed DPI scaling. `sapp_dpi_scale()` now returns the
+  display density divided by 160 dpi (e.g. 2.625 or 3.0 on modern Android phones).
+  With `sapp_desc.high_dpi = false` the framebuffer size is now the window size
+  divided by the display density (previously it was hardcoded to half the window size)
+
+  PR: https://github.com/floooh/sokol/pull/1666
+
+- sokol_gfx.h: added new 'explicit' depth formats `SG_PIXELFORMAT_DEPTH16` and
+  `SG_PIXELFORMAT_DEPTH32F`.
+
+  Issue: https://github.com/floooh/sokol/issues/1663
+  PR: https://github.com/floooh/sokol/pull/1667
+
+- sokol_args.h: various code review fixes and improved testing
+  (details are in the PR description)
+
+  Issue: https://github.com/floooh/sokol/issues/1660
+  PR: https://github.com/floooh/sokol/pull/1668
+
 ### 21-Nov-2026
 
 - sokol_gfx.h: added indirect draw and dispatch on backends with
